@@ -88,6 +88,8 @@ def duration(start: datetime | None, end: datetime | None) -> str:
     minutes = int((end - start).total_seconds() // 60)
     if minutes < 1:
         return "under 1m"
+    if minutes >= 2880:     # first event to last. A thread that is picked up again over weeks reads better in days
+        return f"{minutes // 1440}d{minutes % 1440 // 60:02d}h"
     return f"{minutes}m" if minutes < 60 else f"{minutes // 60}h{minutes % 60:02d}m"
 
 

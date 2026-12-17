@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from . import __version__
 from .analyse import RULES
-from .model import COMMAND, FETCH, MCP, PROMPT, READ, REPLY, SEARCH, SUBAGENT, WRITE, Finding, Session
+from .model import COMMAND, FETCH, MCP, PROMPT, READ, REPLY, SEARCH, SUBAGENT, TOOL, WRITE, Finding, Session
 from .shell import analyse as read_command
 from .shell import hosts_in, is_local
 from .util import PathDisplay, clip, duration, redact
@@ -25,6 +25,11 @@ class Clock:
 
     def time(self, ts: datetime | None, seconds: bool = False) -> str:
         return self._local(ts).strftime("%H:%M:%S" if seconds else "%H:%M") if ts else "--:--"
+
+    def until(self, start: datetime | None, end: datetime | None) -> str:
+        """The end of a span. A session can be picked up again days later, and then the day matters."""
+        same_day = start and end and self._local(start).date() == self._local(end).date()
+        return self.time(end) if same_day or not end else self.day(end)
 
     def iso(self, ts: datetime | None) -> str | None:
         return ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if ts else None
@@ -66,6 +71,8 @@ def _stat_line(session: Session) -> str:
         parts.append(f"{_plural(s['mcp_calls'], 'MCP call')} ({', '.join(servers)})")
     if s["hosts"]:
         parts.append(_plural(len(s["hosts"]), "remote host"))
+    if session.unread_scripts:
+        parts.append(_plural(session.unread_scripts, "script") + " not followed")
     return " · ".join(parts)
 
 
@@ -101,6 +108,11 @@ def render_text(results: list[tuple[Session, list[Finding]]], clock: Clock, show
         out.append("")
     if quiet:
         out.append(f"{_plural(quiet, 'session')} with no findings. `blackbox list` shows them.")
+    unread = [s for s, findings in results if s.unread_scripts and not findings]
+    if unread:
+        out.append(f"{_plural(len(unread), 'session')} with no findings ran scripts blackbox could not follow, so "
+                   f"commands may be missing there: {', '.join(s.id[:8] for s in unread[:6])}"
+                   + (f" and {len(unread) - 6} more" if len(unread) > 6 else ""))
     if not results:
         out.append("No sessions found. Try --since all, or --home to read another home folder.")
     return "\n".join(out).rstrip() + "\n"
@@ -115,7 +127,8 @@ def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, 
         s = stats(session)
         out += [f"## {session.agent} {session.id[:8]}", "",
                 f"- Session: `{session.id}`",
-                f"- When: {clock.day(session.start)} to {clock.time(session.end)} ({duration(session.start, session.end) or 'unknown length'})"
+                f"- When: {clock.day(session.start)} to {clock.until(session.start, session.end)} "
+                f"({duration(session.start, session.end) or 'unknown length'})"
                 + (". The log has no times, so this is the file's time" if session.clock == "file" else ""),
                 f"- Project: `{show(session.cwd) or 'unknown'}`"]
         if session.model or session.version:
@@ -128,6 +141,9 @@ def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, 
                    + (f" and {len(session.paths) - 3} more" if len(session.paths) > 3 else ""))
         if session.skipped_lines:
             out.append(f"- Lines skipped because they could not be read: {session.skipped_lines}")
+        if session.unread_scripts:
+            out.append(f"- Scripts not followed: {session.unread_scripts}. Each ran tools in a way blackbox cannot read "
+                       f"from its text, so commands may be missing here. `blackbox timeline {session.id[:8]}` shows them")
         out.append("")
         if findings:
             out += ["### Findings", ""]
@@ -168,14 +184,14 @@ def to_dict(results: list[tuple[Session, list[Finding]]], clock: Clock, show: Pa
             "agent": s.agent, "id": s.id, "project": show(s.cwd), "model": s.model, "agent_version": s.version,
             "approval": s.approval, "sandbox": s.sandbox, "clock": s.clock,
             "start": clock.iso(s.start), "end": clock.iso(s.end),
-            "logs": [show(p) for p in s.paths], "skipped_lines": s.skipped_lines,
+            "logs": [show(p) for p in s.paths], "skipped_lines": s.skipped_lines, "unread_scripts": s.unread_scripts,
             "stats": stats(s),
             "findings": [{"rule": f.rule, "severity": f.severity.value, "time": clock.iso(f.ts),
                           "title": show.text(redact(f.title)), "evidence": show.text(f.evidence), "count": f.count,
                           "event": f.seq} for f in fs],
             "events": [{"n": e.seq, "time": clock.iso(e.ts), "kind": e.kind, "tool": e.tool,
                         **({"server": e.server} if e.server else {}), **({"subagent": True} if e.sub else {}),
-                        **({"error": True} if e.error else {}),
+                        **({"error": True} if e.error else {}), **({"note": e.note} if e.note else {}),
                         "text": show.text(redact(e.text[:2000]))} for e in s.events if e.kind != REPLY],
         } for s, fs in results],
     }
@@ -209,6 +225,8 @@ def render_timeline(session: Session, findings: list[Finding], clock: Clock, sho
                 bits.append(_plural(quiet[READ], "file") + " read")
             if quiet[SEARCH]:
                 bits.append(_plural(quiet[SEARCH], "search") if quiet[SEARCH] == 1 else f"{quiet[SEARCH]} searches")
+            if quiet[TOOL]:
+                bits.append(_plural(quiet[TOOL], "other tool call"))
             out.append(f"{'':8}  {'':8} {', '.join(bits)}")
             quiet.clear()
 
@@ -216,14 +234,15 @@ def render_timeline(session: Session, findings: list[Finding], clock: Clock, sho
         marks = by_event.get(e.seq, [])
         if e.kind == REPLY and not verbose:
             continue
-        if e.kind in (READ, SEARCH) and not verbose and not marks:
+        if e.kind in (READ, SEARCH, TOOL) and not verbose and not marks and not e.note:
             quiet[e.kind] += 1
             continue
         flush()
-        label = clip(f"{e.server}:{e.tool}", 80) if e.kind == MCP else ""
+        label = clip(f"{e.server}:{e.tool}", 80) if e.kind == MCP else clip(e.tool, 40) if e.kind == TOOL else ""
         text = " ".join(x for x in (label, show.text(clip(e.text, 300 if verbose else 120))) if x)
         tail = "  (sub-agent)" if e.sub else ""
         tail += "  (failed)" if e.error else ""
+        tail += f"  ({e.note})" if e.note else ""
         out.append(f"{clock.time(e.ts, True)}  {e.kind:<8} {text}{tail}")
         if verbose and e.output and e.kind != PROMPT:
             out.append(f"{'':8}  {'':8} -> {show.text(clip(e.output, 140))}")

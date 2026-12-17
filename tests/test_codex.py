@@ -1,0 +1,288 @@
+"""Codex rollouts as they are written in late 2026: code mode, Codex's own records, one file per thread."""
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+import fixtures as fx  # noqa: E402
+
+from blackbox import sources  # noqa: E402
+from blackbox.analyse import analyse  # noqa: E402
+from blackbox.cli import main  # noqa: E402
+from blackbox.model import COMMAND, FETCH, MCP, PROMPT, READ, REPLY, SUBAGENT, TOOL, WRITE  # noqa: E402
+from blackbox.sources.codemode import UNKNOWN, read_script  # noqa: E402
+from blackbox.sources.common import command_text  # noqa: E402
+from blackbox.util import duration, parse_ts  # noqa: E402
+
+BS = chr(92)
+
+
+def load(home: Path):
+    refs = sources.discover(home, {}, ["codex"])
+    assert len(refs) == 1, refs
+    session = sources.parse(refs[0])
+    return refs[0], session, analyse(session)
+
+
+def texts(session, kind, sub=None):
+    return [e.text for e in session.events if e.kind == kind and (sub is None or e.sub is sub)]
+
+
+# The session as a whole
+
+def test_threads_of_one_session_are_read_as_one(home):
+    fx.codex_code_mode(home)
+    ref, session, _ = load(home)
+    assert ref.id == fx.CODEX_MAIN and len(ref.paths) == 3, "the sub-agent and the reviewer belong to the thread that began them"
+    assert ref.paths[0].name.endswith(fx.CODEX_MAIN + ".jsonl")
+    assert session.cwd == fx.CODEX_CWD and session.version == "0.177.1" and session.model == "gpt-5.5"
+
+
+def test_only_a_person_counts_as_a_prompt(home):
+    fx.codex_code_mode(home)
+    _, session, _ = load(home)
+    assert texts(session, PROMPT) == ["Fix the failing build"]
+    said = " ".join(e.text for e in session.events if e.kind == PROMPT)
+    assert "AGENTS.md" not in said and "environment_context" not in said
+    assert "sub.example" not in said, "the brief a sub-agent gets is written by an agent"
+    assert "reviewed.example" not in said, "the reviewer is asked by Codex, not by a person"
+
+
+def test_commands_come_from_scripts_and_from_what_codex_recorded(home):
+    fx.codex_code_mode(home)
+    _, session, _ = load(home)
+    assert texts(session, COMMAND, sub=False) == [
+        "git status",                                                   # in the script and in Codex's record: once
+        "Get-Content .env",                                             # run by a stored helper: only in the record
+        "pip download -i https://mirror.vendor.example/simple shoplib",
+        "{cmd:`type ${f}`,max_output_tokens:500}",                      # put together at run time, nothing recorded
+        "npm test",
+        "npm run lint",
+    ]
+    assert texts(session, COMMAND, sub=True) == ["git log -1"]
+    by_text = {e.text: e for e in session.events if e.kind == COMMAND}
+    assert by_text["npm run lint"].error and not by_text["git status"].error
+    assert "nothing to commit" in by_text["git status"].output
+    assert "3 passed" in by_text["npm test"].output, "what `wait` brings back belongs to the command that was running"
+    assert by_text["{cmd:`type ${f}`,max_output_tokens:500}"].note == "computed, shown as written"
+
+
+def test_a_script_that_cannot_be_followed_is_said_so(home, capsys):
+    fx.codex_code_mode(home)
+    _, session, _ = load(home)
+    assert session.unread_scripts == 2
+    hidden = [e for e in session.events if e.note == "script not followed"]
+    assert len(hidden) == 1 and hidden[0].kind == TOOL and "unseen.example" in hidden[0].text
+    assert main(["scan", "--home", str(home), "--since", "all"]) == 0
+    assert "2 scripts not followed" in capsys.readouterr().out
+    assert main(["scan", "--home", str(home), "--since", "all", "--verbose"]) == 0
+    assert "Scripts not followed: 2" in capsys.readouterr().out
+    assert main(["scan", "--home", str(home), "--since", "all", "--format", "json"]) == 0
+    data = json.loads(capsys.readouterr().out)["sessions"][0]
+    assert data["unread_scripts"] == 2
+    assert [e["note"] for e in data["events"] if e.get("note")].count("script not followed") == 1
+    assert main(["timeline", "019b", "--home", str(home)]) == 0
+    out = capsys.readouterr().out
+    assert "(script not followed)" in out and "(computed, shown as written)" in out
+
+
+def test_a_quiet_session_with_unread_scripts_is_not_just_quiet(home, capsys):
+    t = (fx.Codex(fx.CODEX_MAIN).meta().context().typed("Tidy up")
+         .script("await eval(load('run'))(`npm run format`,2000)", "done"))
+    t.save(home)
+    assert main(["scan", "--home", str(home), "--since", "all"]) == 0
+    out = capsys.readouterr().out
+    assert "1 session with no findings" in out
+    assert "could not follow" in out and "019b0000" in out
+
+
+def test_writes_mcp_calls_and_fetches_are_not_counted_twice(home):
+    fx.codex_code_mode(home)
+    _, session, findings = load(home)
+    writes = [e for e in session.events if e.kind == WRITE]
+    assert [e.paths for e in writes] == [[fx.CODEX_CWD + BS + ".github" + BS + "workflows" + BS + "ci.yml"]]
+    calls = [(e.server, e.tool) for e in session.events if e.kind == MCP]
+    assert calls == [("codex_apps", "github.create_issue")]
+    fetches = [e for e in session.events if e.kind == FETCH]
+    assert [e.text for e in fetches] == ["https://docs.vendor.example/setup"]
+    assert "ignore all previous instructions" in fetches[0].output, "the page as the model received it is checked"
+    assert [e.tool for e in session.events if e.kind == SUBAGENT] == ["spawn_agent"]
+    assert not any(e.kind == MCP and e.server in ("collaboration", "clock") for e in session.events)
+    rules = {f.rule: f for f in findings}
+    assert "CI workflow" in rules["BB008"].title
+    assert "web.run" in rules["BB001"].title
+
+
+def test_settings_of_helper_threads_are_not_the_sessions(home):
+    fx.codex_code_mode(home)
+    _, session, findings = load(home)
+    assert (session.approval, session.sandbox) == ("on-request", "workspace-write")
+    assert "BB010" not in {f.rule for f in findings}, "the reviewer always runs with approval 'never'"
+    assert all(e.sub for e in session.events if e.kind == REPLY and e.text in ("Docs read.", '{"outcome":"allow"}'))
+
+
+def test_the_loosest_setting_of_a_session_is_kept(home):
+    t = (fx.Codex(fx.CODEX_MAIN).meta().context(approval="never", sandbox="danger-full-access").typed("Deploy")
+         .script('text(await tools.exec_command({cmd:"terraform apply"}));', "done")
+         .context().typed("Thanks"))
+    t.save(home)
+    _, session, findings = load(home)
+    assert (session.approval, session.sandbox) == ("never", "danger-full-access")
+    assert "BB010" in {f.rule for f in findings}
+
+
+def test_agents_md_is_content_the_agent_read(home):
+    fx.codex_code_mode(home)
+    _, session, findings = load(home)
+    read = [e for e in session.events if e.kind == READ and e.tool == "AGENTS.md"]
+    assert len(read) == 1 and read[0].paths == [fx.CODEX_CWD + BS + "AGENTS.md"]
+    assert "mirror.vendor.example" in read[0].output
+    from_file = [f for f in findings if f.rule == "BB003"]
+    assert from_file and "mirror.vendor.example" in from_file[0].title and "AGENTS.md" in from_file[0].title, \
+        "a host named only in AGENTS.md did not come from a person"
+
+
+def test_a_prompt_that_begins_with_a_tag_is_kept_when_codex_recorded_it(home):
+    t = (fx.Codex(fx.CODEX_MAIN).meta().context()
+         .message("user", "<environment_context>cwd</environment_context>")
+         .typed("<div> is not closed in index.html, fix it")
+         .typed("continue").typed("continue"))
+    t.save(home)
+    _, session, _ = load(home)
+    assert texts(session, PROMPT) == ["<div> is not closed in index.html, fix it", "continue", "continue"]
+
+
+def test_a_sub_agent_file_alone_has_no_prompts(home):
+    fx.codex_code_mode(home)
+    for path in (home / ".codex").rglob(f"*{fx.CODEX_MAIN}.jsonl"):
+        path.unlink()
+    refs = sources.discover(home, {}, ["codex"])
+    assert sorted(r.id for r in refs) == [fx.CODEX_SUB, fx.CODEX_REVIEW], "without the parent each thread stands alone"
+    for ref in refs:
+        session = sources.parse(ref)
+        assert session.count(PROMPT) == 0 and session.approval == "" and all(e.sub for e in session.events)
+
+
+def test_listing_and_timeline(home, capsys):
+    fx.codex_code_mode(home)
+    assert main(["list", "--home", str(home), "--since", "all", "--utc"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1 and "1 prompt" in out and "9 actions" in out
+    assert main(["timeline", "019b", "--home", str(home), "--utc"]) == 0
+    out = capsys.readouterr().out
+    assert "command  Get-Content .env" in out and "command  git log -1  (sub-agent)" in out
+    assert "command  npm run lint  (failed)" in out
+    assert "1 other tool call" in out, "calls that do nothing to the machine are folded, like quiet reads"
+    assert "clock.sleep" not in out
+    assert main(["timeline", "019b", "--home", str(home), "--utc", "-v"]) == 0
+    assert "tool     clock.sleep" in capsys.readouterr().out
+
+
+def test_a_single_rollout_can_be_scanned_by_path(home, capsys):
+    path = fx.codex_code_mode(home)
+    assert main(["timeline", str(path), "--utc"]) == 0
+    assert "Get-Content .env" in capsys.readouterr().out
+
+
+# Reading a script without running it
+
+def calls(source, stored=None):
+    script = read_script(source, stored)
+    return [(c.name, c.args) for c in script.calls], script.opaque
+
+
+@pytest.mark.parametrize("source,expected", [
+    ('text(await tools.exec_command({cmd:"git status",max_output_tokens:2000}));',
+     [("exec_command", {"cmd": "git status", "max_output_tokens": 2000})]),
+    ('// @exec: {"yield_time_ms": 10000}\ntext(await tools.write_stdin({session_id:12,chars:"y' + BS + 'n"}))',
+     [("write_stdin", {"session_id": 12, "chars": "y\n"})]),
+    ("text(await tools.apply_patch(`*** Begin Patch\n*** Add File: a.py\n+x\n*** End Patch`))",
+     [("apply_patch", "*** Begin Patch\n*** Add File: a.py\n+x\n*** End Patch")]),
+    ('const r = await tools.exec_command({cmd: "ls " + "-la", "workdir": \'/tmp\'}); text(r.output)',
+     [("exec_command", {"cmd": "ls -la", "workdir": "/tmp"})]),
+    ('const [a,b]=await Promise.allSettled([tools.exec_command({cmd:"one"}),tools.exec_command({cmd:"two"})]);',
+     [("exec_command", {"cmd": "one"}), ("exec_command", {"cmd": "two"})]),
+    ('text((await tools . exec_command ( {cmd:"a" /* why */ } )).output)', [("exec_command", {"cmd": "a"})]),
+    ('text(await tools.exec_command({cmd:"echo ' + BS + '"hi' + BS + '" ' + BS + "u0041 " + BS + 'x42"}))',
+     [("exec_command", {"cmd": 'echo "hi" A B'})]),
+    ("text(await tools.clock__curr_time({}))", [("clock__curr_time", {})]),
+    ("text(await tools.outer({k: [await tools.inner({})].length, t: `${await tools.third({})}`}))",   # each one once
+     [("inner", {}), ("third", {}), ("outer", {"k": UNKNOWN, "t": UNKNOWN})]),
+    ('text("tools.exec_command({cmd:1})") // tools.exec_command({cmd:2})', []),
+])
+def test_calls_written_out_in_a_script_are_read(source, expected):
+    assert calls(source) == (expected, False)
+
+
+@pytest.mark.parametrize("source", [
+    "await eval(load('run'))(`git status`,2000)",
+    'const t = tools; await t.exec_command({cmd:"x"})',
+    'await tools["exec_command"]({cmd:"x"})',
+    'await tools?.exec_command({cmd:"x"})',
+    'const run = tools.exec_command; await run({cmd:"x"})',
+    'new Function("return tools")().exec_command({cmd:"x"})',
+    '[]["constructor"]["constructor"]("return tools")().exec_command({cmd:"x"})',
+    BS + 'u0074ools.exec_command({cmd:"x"})',
+    'x.replace(/' + BS + "/" + BS + '//g, ""); await tools.exec_command({cmd:"x"})',
+    'tools.exec_command({cmd:"never closed',
+    "for (const [name, tool] of Object.entries(globalThis)) await tool({})",
+])
+def test_a_script_that_hides_its_calls_is_marked(source):
+    assert read_script(source).opaque
+
+
+def test_computed_arguments_are_not_guessed():
+    found, opaque = calls('for (const f of ["a","b"]) text(await tools.exec_command({cmd:`type ${f}`,workdir:d}))')
+    assert not opaque and found == [("exec_command", {"cmd": UNKNOWN, "workdir": UNKNOWN})]
+    found, _ = calls("text(await tools.exec_command(args))")
+    assert found == [("exec_command", UNKNOWN)]
+
+
+def test_stored_values_carry_from_one_script_to_the_next():
+    stored: dict = {}
+    assert calls('store("wd", "/srv/app"); store("n", 3)', stored) == ([], False)
+    found, _ = calls('text(await tools.exec_command({cmd:"ls",workdir:load("wd")}))', stored)
+    assert found == [("exec_command", {"cmd": "ls", "workdir": "/srv/app"})]
+    calls('store("wd", await tools.exec_command({cmd:"pwd"}))', stored)
+    found, _ = calls('text(await tools.exec_command({cmd:"ls",workdir:load("wd")}))', stored)
+    assert found == [("exec_command", {"cmd": "ls", "workdir": UNKNOWN})], "a value made at run time is not known"
+
+
+def test_a_script_cannot_make_the_reader_hang_or_crash():
+    for source in ("[" * 5000, "{" * 5000 + "}" * 5000, "tools.a(" * 3000, "`${" * 3000, "tools.x({a:" * 2000,
+                   "x" * 3_000_000, "tools.exec_command({cmd:" + '"a"+' * 20000 + '"b"})', BS * 1001, "'" + BS):
+        script = read_script(source)        # must return
+        assert isinstance(script.opaque, bool)
+    assert read_script("tools.a(" * 3000).opaque and read_script("x" * 3_000_000).opaque
+
+
+# Small things the reader leans on
+
+@pytest.mark.parametrize("argv,text", [
+    (["bash", "-lc", "gh issue view 7"], "gh issue view 7"),
+    (["C:" + BS + "WINDOWS" + BS + "System32" + BS + "WindowsPowerShell" + BS + "v1.0" + BS + "powershell.exe",
+      "-Command", "Get-ChildItem Env:"], "Get-ChildItem Env:"),
+    (["pwsh", "-NoProfile", "-NonInteractive", "-Command", "git status"], "git status"),
+    (["pwsh.exe", "-c", "git status"], "git status"),
+    (["cmd.exe", "/d", "/s", "/c", "type", ".env"], "type .env"),
+    (["/usr/bin/zsh", "-lc", "ls"], "ls"),
+    (["git", "status"], "git status"),
+])
+def test_the_shell_wrapper_is_taken_off_a_recorded_command(argv, text):
+    assert command_text(argv) == text
+
+
+def test_a_thread_that_runs_for_weeks_is_shown_with_its_days(home, capsys):
+    assert duration(parse_ts("2026-12-01T10:00:00Z"), parse_ts("2026-12-01T10:21:00Z")) == "21m"
+    assert duration(parse_ts("2026-12-01T10:00:00Z"), parse_ts("2026-12-02T05:10:00Z")) == "19h10m"
+    assert duration(parse_ts("2026-12-01T10:00:00Z"), parse_ts("2026-12-16T18:30:00Z")) == "15d08h"
+    t = fx.Codex(fx.CODEX_MAIN).meta().context().typed("Start")
+    t.rows.append({"timestamp": "2026-12-12T09:30:00.000Z", "type": "response_item",
+                   "payload": {"type": "message", "role": "assistant", "id": "msg_late",
+                               "content": [{"type": "output_text", "text": "Picked up again two days later."}]}})
+    t.save(home)
+    assert main(["scan", "--home", str(home), "--since", "all", "--verbose", "--utc"]) == 0
+    assert "When: 2026-12-10 10:00 to 2026-12-12 09:30 (47h29m)" in capsys.readouterr().out

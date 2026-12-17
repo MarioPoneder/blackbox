@@ -46,6 +46,7 @@ class Event:
     output: str | None = None      # what came back, when the log has it
     error: bool = False
     sub: bool = False              # done by a sub-agent
+    note: str = ""                 # what a reader should know about how far this event can be trusted
     seq: int = 0
 
 
@@ -72,6 +73,7 @@ class Session:
     sandbox: str = ""
     events: list[Event] = field(default_factory=list)
     skipped_lines: int = 0         # lines that could not be read
+    unread_scripts: int = 0        # scripts that ran tools in a way blackbox could not follow (Codex code mode)
     clock: str = "log"             # "log": times come from the log; "file": only the file time is known
 
     def add(self, event: Event) -> Event:

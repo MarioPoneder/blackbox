@@ -1,0 +1,388 @@
+"""Codex code mode: the model writes JavaScript, and the JavaScript calls the tools.
+
+A rollout then holds one `exec` call whose input is a script such as
+
+    text(await tools.exec_command({cmd: "git status", max_output_tokens: 2000}))
+
+blackbox never runs a script. It reads the calls whose arguments are written out in full, and it says so when
+a script reaches the tools in a way that cannot be read from its text: through `eval`, through a helper that an
+earlier script stored, or by handing `tools` to something else.
+
+This is a reader, not a JavaScript parser. A script written to hide what it does can hide it from this file.
+The commands Codex itself records beside the script do not depend on the script, and the Codex reader prefers
+them whenever the rollout has them.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+UNKNOWN = type("Unknown", (), {"__repr__": lambda self: "<computed>", "__bool__": lambda self: False})()
+"""Stands for a value the script works out when it runs."""
+
+_IDENT = re.compile(r"[A-Za-z_$][\w$]*")
+_NUMBER = re.compile(r"-?(?:0[xX][0-9a-fA-F]+|\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+)")
+_WORDS = {"true": True, "false": False, "null": None, "undefined": None}
+# Using one of these can run code, or reach a tool, that the script text does not show.
+_DYNAMIC = {"eval", "Function", "import", "require", "Reflect", "Proxy", "globalThis", "constructor", "ALL_TOOLS"}
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+_PLAIN = {'"': re.compile(r'[^"\\\n]+'), "'": re.compile(r"[^'\\\n]+"), "`": re.compile(r"[^`\\$]+")}
+_MAX_DEPTH = 40           # brackets inside brackets in one argument. Deeper than this was not written to be read.
+_MAX_SCRIPT = 2_000_000   # characters
+
+
+@dataclass
+class Call:
+    name: str                 # the tool as the script names it: exec_command, apply_patch, mcp__github__create_issue
+    args: object              # str, dict, list or number, with UNKNOWN wherever a value is computed
+    source: str = ""          # the argument as written
+
+
+@dataclass
+class Script:
+    calls: list[Call] = field(default_factory=list)
+    opaque: bool = False      # the script may have used a tool in a way its text does not show
+
+
+class _Stop(Exception):
+    """The text does not read as JavaScript, as far as this file reads JavaScript."""
+
+
+def read_script(source: str, stored: dict | None = None) -> Script:
+    """The tool calls a script makes. `stored` carries store(key, value) from one script of a session to the next."""
+    script = Script()
+    if len(source) > _MAX_SCRIPT:
+        script.opaque = True
+        return script
+    try:
+        _Reader(source, script, {} if stored is None else stored).scan(0, len(source), 0)
+    except (_Stop, RecursionError):
+        script.opaque = True
+    return script
+
+
+def known(value: object) -> bool:
+    """True when nothing inside the value is computed."""
+    if value is UNKNOWN:
+        return False
+    if isinstance(value, dict):
+        return all(known(v) for v in value.values())
+    if isinstance(value, list):
+        return all(known(v) for v in value)
+    return True
+
+
+class _Reader:
+    def __init__(self, source: str, script: Script, stored: dict):
+        self.s, self.script, self.stored = source, script, stored
+
+    # Moving through the text
+
+    def comment(self, i: int, end: int) -> int:
+        """The index after the comment that starts at i, or i when there is none."""
+        s = self.s
+        if s.startswith("//", i):
+            j = s.find("\n", i, end)
+            return end if j < 0 else j + 1
+        if s.startswith("/*", i):
+            j = s.find("*/", i, end)
+            return end if j < 0 else j + 2
+        return i
+
+    def space(self, i: int, end: int, semicolons: bool = True) -> int:
+        """Skip white space and comments, and the semicolons between statements unless told not to."""
+        s = self.s
+        skip = " \t\r\n;" if semicolons else " \t\r\n"
+        while i < end:
+            if s[i] in skip:
+                i += 1
+                continue
+            j = self.comment(i, end)
+            if j == i:
+                break
+            i = j
+        return i
+
+    def string(self, i: int, end: int, quiet: bool = False) -> tuple[object, int]:
+        """A quoted string or a template. Returns its value, or UNKNOWN for a template with ${...} in it.
+
+        `quiet` only finds where the string ends. It is used when looking ahead, so that a tool call inside
+        ${...} is noted once, when the text is read in order.
+        """
+        s, quote = self.s, self.s[i]
+        plain = _PLAIN[quote]
+        out, j, computed = [], i + 1, False
+        while j < end:
+            m = plain.match(s, j, end)
+            if m:
+                if not quiet:
+                    out.append(m.group(0))
+                j = m.end()
+                continue
+            c = s[j]
+            if c == quote:
+                return (UNKNOWN if computed else "".join(out)), j + 1
+            if c == "\\" and j + 1 < end:
+                e = s[j + 1]
+                j += 2
+                if e == "u" and s.startswith("{", j):
+                    k = s.find("}", j, min(end, j + 10))
+                    if k < 0:
+                        raise _Stop
+                    out.append(_char(s[j + 1:k]))
+                    j = k + 1
+                elif e == "u":
+                    out.append(_char(s[j:j + 4]))
+                    j += 4
+                elif e == "x":
+                    out.append(_char(s[j:j + 2]))
+                    j += 2
+                elif e == "\r" and s.startswith("\n", j):
+                    j += 1                                  # a line continuation
+                elif e != "\n":
+                    out.append(_ESCAPES.get(e, e))
+            elif c == "$" and s.startswith("{", j + 1):
+                close = self.closing(j + 1, end)
+                if not quiet:
+                    self.scan(j + 2, close, 1)              # a tool call inside ${...} still counts
+                computed = True
+                j = close + 1
+            elif c == "$":
+                out.append(c)
+                j += 1
+            else:
+                raise _Stop                                 # a line break inside quotes, or a lone backslash
+        raise _Stop
+
+    def closing(self, i: int, end: int) -> int:
+        """The index of the bracket that closes the one at i."""
+        s = self.s
+        pairs = {"(": ")", "[": "]", "{": "}"}
+        stack: list[str] = []
+        while i < end:
+            c = s[i]
+            if c in "\"'`":
+                _, i = self.string(i, end, quiet=True)
+                continue
+            j = self.comment(i, end)
+            if j > i:
+                i = j
+                continue
+            if c in pairs:
+                stack.append(pairs[c])
+            elif c in ")]}":
+                if not stack or stack.pop() != c:
+                    raise _Stop
+                if not stack:
+                    return i
+            i += 1
+        raise _Stop
+
+    def expression_end(self, i: int, end: int) -> int:
+        """Where the expression that starts at i stops: at a comma, a semicolon or its parent's closing bracket."""
+        s = self.s
+        while i < end:
+            c = s[i]
+            if c in "\"'`":
+                _, i = self.string(i, end, quiet=True)
+            elif c in "([{":
+                i = self.closing(i, end) + 1
+            elif c in ",;)]}":
+                return i
+            else:
+                j = self.comment(i, end)
+                i = j if j > i else i + 1
+        return end
+
+    # Values
+
+    def value(self, i: int, end: int, depth: int) -> tuple[object, int]:
+        """The value written at i, or UNKNOWN when it is computed. Returns the index after it."""
+        if depth > _MAX_DEPTH:
+            raise _Stop
+        i = self.space(i, end)
+        result, i = self.primary(i, end, depth)
+        while True:
+            j = self.space(i, end, semicolons=False)
+            if j < end and self.s[j] == "+" and not self.s.startswith(("++", "+="), j):
+                other, i = self.primary(self.space(j + 1, end), end, depth)
+                result = result + other if isinstance(result, str) and isinstance(other, str) else UNKNOWN
+                continue
+            if j >= end or self.s[j] in ",;)]}":
+                return result, j
+            # Something follows that changes the value: a method call, an operator, an index.
+            stop = self.expression_end(i, end)
+            self.scan(i, stop, depth + 1)                   # what came before i has been read already
+            return UNKNOWN, stop
+
+    def primary(self, i: int, end: int, depth: int) -> tuple[object, int]:
+        s = self.s
+        if i >= end:
+            raise _Stop
+        c = s[i]
+        if c in "\"'`":
+            return self.string(i, end)
+        if c == "{":
+            return self.object(i, end, depth)
+        if c == "[":
+            close = self.closing(i, end)
+            items, j = [], self.space(i + 1, close)
+            while j < close:
+                item, k = self.value(j, close, depth + 1)
+                items.append(item)
+                k = self.space(k, close)
+                if k < close and s[k] == ",":
+                    k = self.space(k + 1, close)
+                if k <= j:
+                    raise _Stop
+                j = k
+            return items, close + 1
+        m = _NUMBER.match(s, i, end)
+        if m and (c.isdigit() or c in "-."):
+            text = m.group(0)
+            try:
+                return (int(text, 0) if re.fullmatch(r"-?(?:0[xX][0-9a-fA-F]+|\d+)", text) else float(text)), m.end()
+            except ValueError:
+                return UNKNOWN, m.end()
+        m = _IDENT.match(s, i, end)
+        if m and m.group(0) in _WORDS:
+            return _WORDS[m.group(0)], m.end()
+        if m and m.group(0) == "load":
+            j = self.space(m.end(), end, semicolons=False)
+            if j < end and s[j] == "(":
+                close = self.closing(j, end)
+                key, k = self.value(j + 1, close, depth + 1)
+                if isinstance(key, str) and self.space(k, close) == close:
+                    return self.stored.get(key, UNKNOWN), close + 1
+        stop = self.expression_end(i, end)
+        if stop == i:
+            raise _Stop
+        self.scan(i, stop, depth + 1)
+        return UNKNOWN, stop
+
+    def object(self, i: int, end: int, depth: int) -> tuple[object, int]:
+        s, close = self.s, self.closing(i, end)
+        out: dict = {}
+        j = self.space(i + 1, close)
+        while j < close:
+            if s.startswith("...", j):                      # a spread: keys that cannot be read
+                stop = self.expression_end(j + 3, close)
+                self.scan(j + 3, stop, depth + 1)
+                out["..."] = UNKNOWN
+                j = stop
+            else:
+                key: object
+                if s[j] in "\"'`":
+                    key, j = self.string(j, close)
+                elif s[j] == "[":
+                    k = self.closing(j, close)
+                    self.scan(j + 1, k, depth + 1)
+                    key, j = UNKNOWN, k + 1
+                else:
+                    m = _IDENT.match(s, j, close) or _NUMBER.match(s, j, close)
+                    if not m:
+                        raise _Stop
+                    key, j = m.group(0), m.end()
+                j = self.space(j, close, semicolons=False)
+                if j < close and s[j] == ":":
+                    val, j = self.value(j + 1, close, depth + 1)
+                elif j < close and s[j] == "(":             # a method written inside the object
+                    stop = self.expression_end(j, close)
+                    self.scan(j, stop, depth + 1)
+                    val, j = UNKNOWN, stop
+                else:
+                    val = UNKNOWN                           # shorthand {cmd}: the value is a variable
+                out[key if isinstance(key, str) else "..."] = val
+            j = self.space(j, close, semicolons=False)
+            if j < close and s[j] == ",":
+                j = self.space(j + 1, close)
+            elif j < close:
+                raise _Stop
+        return out, close + 1
+
+    # The script
+
+    def scan(self, i: int, end: int, depth: int) -> None:
+        """Walk a piece of the script and note every use of `tools`."""
+        if depth > _MAX_DEPTH:
+            raise _Stop
+        s, previous = self.s, ""
+        while True:
+            i = self.space(i, end)
+            if i >= end:
+                return
+            c = s[i]
+            if c in "\"'`":
+                _, i = self.string(i, end)
+                previous = "string"
+                continue
+            m = _IDENT.match(s, i, end)
+            if not m:
+                if c == "\\":
+                    self.script.opaque = True               # a name can be spelled with Unicode escapes
+                elif c == "/" and not (previous in (")", "]", "string") or previous[-1:].isalnum()
+                                       or previous[-1:] in "_$"):
+                    self.script.opaque = True               # a regular expression: its end cannot be told for sure
+                elif c == "(" and previous == "]":
+                    self.script.opaque = True               # a call through a computed name, such as x["a" + "b"]()
+                previous = c
+                i += 1
+                continue
+            word, i = m.group(0), m.end()
+            if word in _DYNAMIC:
+                self.script.opaque = True
+            elif previous == ".":
+                pass                                        # a property of something else, such as result.tools
+            elif word == "tools":
+                i = self.tool_use(i, end, depth)
+            elif word == "store":
+                i = self.store(i, end, depth)
+            previous = word
+
+    def tool_use(self, i: int, end: int, depth: int) -> int:
+        """`tools` was just read. Anything but tools.name(argument) is a use that cannot be followed."""
+        s = self.s
+        j = self.space(i, end, semicolons=False)
+        if j < end and s[j] == ".":
+            m = _IDENT.match(s, self.space(j + 1, end, semicolons=False), end)
+            if m:
+                k = self.space(m.end(), end, semicolons=False)
+                if k < end and s[k] == "(":
+                    close = self.closing(k, end)
+                    first = self.space(k + 1, close)
+                    args: object = {}
+                    if first < close:
+                        args, after = self.value(first, close, depth + 1)
+                        after = self.space(after, close)
+                        if after < close:                   # more arguments than a tool takes
+                            self.scan(after, close, depth + 1)
+                    self.script.calls.append(Call(m.group(0), args, s[first:close].strip()))
+                    return close + 1
+        self.script.opaque = True
+        return i
+
+    def store(self, i: int, end: int, depth: int) -> int:
+        """store("key", value): remember what a later load("key") returns."""
+        s = self.s
+        j = self.space(i, end, semicolons=False)
+        if j >= end or s[j] != "(":
+            return i
+        close = self.closing(j, end)
+        key, k = self.value(j + 1, close, depth + 1)
+        k = self.space(k, close)
+        val: object = UNKNOWN
+        if k < close and s[k] == ",":
+            val, _ = self.value(k + 1, close, depth + 1)
+        if isinstance(key, str):
+            self.stored[key] = val
+        else:
+            self.stored.clear()                             # any key may have changed
+        return close + 1
+
+
+def _char(digits: str) -> str:
+    try:
+        return chr(int(digits, 16))
+    except (ValueError, OverflowError):
+        raise _Stop from None

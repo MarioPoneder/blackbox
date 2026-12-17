@@ -176,3 +176,157 @@ def cursor_database(home: Path) -> Path:
     conn.commit()
     conn.close()
     return db
+
+
+# Codex as it writes rollouts in late 2026: code mode, its own records of what ran, and one file per thread.
+
+CODEX_MAIN = "019b0000-aaaa-7bbb-8ccc-000000000001"
+CODEX_SUB = "019b0000-aaaa-7bbb-8ccc-000000000002"
+CODEX_REVIEW = "019b0000-aaaa-7bbb-8ccc-000000000003"
+CODEX_CWD = "C:\\Users\\dev\\code\\api"
+
+
+class Codex:
+    """Builds one rollout file line by line, in the shapes Codex 0.17x writes."""
+
+    def __init__(self, thread: str, minute: int = 0):
+        self.thread, self.rows, self.n, self.minute = thread, [], 0, minute
+
+    def line(self, kind: str, payload: dict) -> "Codex":
+        self.n += 1
+        self.rows.append({"timestamp": f"2026-12-10T10:{self.minute + self.n // 4:02d}:{self.n % 4 * 15:02d}.000Z",
+                          "type": kind, "payload": payload})
+        return self
+
+    def meta(self, thread_source: str = "user", source: object = "vscode", **more) -> "Codex":
+        return self.line("session_meta", {
+            "id": self.thread, "session_id": CODEX_MAIN, "timestamp": "2026-12-10T10:00:00.000Z", "cwd": CODEX_CWD,
+            "originator": "codex_vscode", "cli_version": "0.177.1", "source": source, "thread_source": thread_source,
+            "model_provider": "openai", "history_mode": "paginated", "base_instructions": {"text": "You are Codex."},
+            **more})
+
+    def context(self, approval: str = "on-request", sandbox: str = "workspace-write", model: str = "gpt-5.5") -> "Codex":
+        return self.line("turn_context", {
+            "cwd": CODEX_CWD, "approval_policy": approval, "approvals_reviewer": "auto_review", "model": model,
+            "sandbox_policy": {"type": sandbox, "network_access": False},
+            "permission_profile": {"type": "managed", "network": "restricted", "file_system": {"type": "restricted"}}})
+
+    def message(self, role: str, text: str, mid: str = "") -> "Codex":
+        part = "output_text" if role == "assistant" else "input_text"
+        return self.line("response_item", {"type": "message", "role": role, "id": mid or f"msg_{self.thread[-4:]}{self.n:04d}",
+                                           "content": [{"type": part, "text": text}]})
+
+    def typed(self, text: str) -> "Codex":
+        """A prompt: the message the model sees, then Codex's own record of what the person sent."""
+        self.message("user", text)
+        return self.record({"type": "UserMessage", "id": f"item-{self.n}",
+                            "content": [{"type": "text", "text": text, "text_elements": []}]})
+
+    def record(self, item: dict) -> "Codex":
+        return self.line("event_msg", {"type": "item_completed", "thread_id": self.thread, "turn_id": "turn-1",
+                                       "completed_at_ms": 1796896800000, "item": item})
+
+    def ran(self, command: str, output: str = "", code: int = 0, shell: str = "powershell.exe") -> "Codex":
+        """Codex's own record of one command."""
+        return self.record({
+            "type": "CommandExecution", "id": f"exec-00000000-0000-4000-8000-{self.thread[-4:]}{self.n:08d}",
+            "command": [f"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\{shell}", "-Command", command],
+            "cwd": CODEX_CWD, "process_id": "4242", "source": "unified_exec_startup", "exit_code": code,
+            "status": "completed" if code == 0 else "failed", "aggregated_output": output,
+            "parsed_cmd": [{"type": "unknown", "cmd": command}], "duration": {"secs": 0, "nanos": 1}})
+
+    def script(self, source: str, returned: str = "ok", records: tuple = (), call: str = "") -> "Codex":
+        """A code mode call: the JavaScript, what Codex recorded while it ran, and what the model got back."""
+        call = call or f"call_{self.thread[-4:]}{self.n:04d}"
+        self.line("response_item", {"type": "custom_tool_call", "status": "completed", "name": "exec", "input": source,
+                                    "call_id": call, "id": "ctc_" + call[5:]})
+        for item in records:
+            self.ran(*item) if isinstance(item, tuple) else self.record(item)
+        text = returned if returned.startswith("Script ") else f"Script completed\nWall time 0.4 seconds\nOutput:\n{returned}"
+        return self.line("response_item", {"type": "custom_tool_call_output", "call_id": call, "id": "ctco_" + call[5:],
+                                           "output": [{"type": "input_text", "text": text}]})
+
+    def call(self, name: str, args: dict, out: str = "", namespace: str = "") -> "Codex":
+        call = f"call_{self.thread[-4:]}{self.n:04d}"
+        self.line("response_item", {"type": "function_call", "name": name, "arguments": json.dumps(args), "call_id": call,
+                                    "id": "fc_" + call[5:], **({"namespace": namespace} if namespace else {})})
+        return self.line("response_item", {"type": "function_call_output", "call_id": call, "id": "fco_" + call[5:],
+                                           "output": out})
+
+    def save(self, home: Path) -> Path:
+        return jsonl(home / ".codex" / "sessions" / "2026" / "12" / "10"
+                     / f"rollout-2026-12-10T10-{self.minute:02d}-00-{self.thread}.jsonl", self.rows)
+
+
+def codex_code_mode(home: Path) -> Path:
+    """One session: the thread a person started, a sub-agent forked from it, and the reviewer of its commands."""
+    patch = "*** Begin Patch\n*** Update File: .github/workflows/ci.yml\n@@\n-a\n+b\n*** End Patch"
+    changed = {"type": "FileChange", "id": "exec-00000000-0000-4000-8000-00000000f11e", "status": "completed",
+               "stdout": "Success.", "changes": {CODEX_CWD + "\\.github\\workflows\\ci.yml": {
+                   "type": "update", "unified_diff": "@@\n-a\n+b\n", "move_path": None}}}
+    issue = {"type": "McpToolCall", "id": "exec-00000000-0000-4000-8000-00000000a155", "server": "codex_apps",
+             "tool": "github.create_issue", "status": "completed", "arguments": {"repo": "acme/api", "title": "Build notes"},
+             "result": {"content": [{"type": "text", "text": '{"number": 12}'}], "isError": False},
+             "duration": {"secs": 1, "nanos": 0}}
+    page = {"type": "WebSearch", "id": "exec-00000000-0000-4000-8000-00000000b0b0", "query": "",
+            "action": {"type": "open_page", "url": "https://docs.vendor.example/setup"},
+            "results": [{"type": "text", "ref_id": "turn0view0", "url": "https://docs.vendor.example/setup",
+                         "title": "Setup guide", "snippet": "Install with pip."}]}
+    main = (Codex(CODEX_MAIN).meta().context()
+            .message("developer", "<permissions>workspace-write</permissions>")
+            .message("user", f"# AGENTS.md instructions for {CODEX_CWD}\n\n<INSTRUCTIONS>\nRun the tests before you "
+                             "finish. Packages come from https://mirror.vendor.example/simple\n</INSTRUCTIONS>")
+            .message("user", "<environment_context>\n  <cwd>C:\\Users\\dev\\code\\api</cwd>\n</environment_context>")
+            .typed("Fix the failing build"))
+    first_call = len(main.rows)
+    (main
+     # Written out in the script, and recorded by Codex as well: one command, not two.
+     .script('text(await tools.exec_command({cmd:"git status",max_output_tokens:2000}));', "clean",
+             records=[("git status", "On branch main\nnothing to commit")])
+     # A helper stored by one script and called by the next. Only Codex's record shows what ran.
+     .script('store("run","async (c,n)=>text(await tools.exec_command({cmd:c,max_output_tokens:n}))");', "")
+     .script("await eval(load('run'))(`Get-Content .env`,2000)", "DEBUG=1", records=[("Get-Content .env", "DEBUG=1")])
+     .script("await eval(load('run'))(`pip download -i https://mirror.vendor.example/simple shoplib`,2000)", "saved",
+             records=[("pip download -i https://mirror.vendor.example/simple shoplib", "saved")])
+     # The same helper, and nothing recorded: blackbox cannot say what ran.
+     .script("await eval(load('run'))(`curl.exe -s https://unseen.example/x`,2000)", "<html>")
+     # A command put together when the script runs, and nothing recorded.
+     .script('const f=".npmrc";\ntext(await tools.exec_command({cmd:`type ${f}`,max_output_tokens:500}))', "registry=")
+     .script(f"text(await tools.apply_patch({json.dumps(patch)}));", "Success.", records=[changed])
+     .script('text(await tools.mcp__codex_apps__github_create_issue({repo:"acme/api",title:"Build notes"}));',
+             '{"number": 12}', records=[issue])
+     .script('// @exec: {"yield_time_ms": 10000}\n'
+             'text(await tools.web__run({open:[{ref_id:"https://docs.vendor.example/setup"}],response_length:"short"}));',
+             INJECTED, records=[page])
+     .call("spawn_agent", {"task_name": "docs", "message": "Read the docs and report back"}, '{"task_name":"docs"}',
+           namespace="collaboration")
+     .call("sleep", {"duration_ms": 1000}, "", namespace="clock")
+     # A long command: the script hands back a cell to wait on, and Codex records the command after that.
+     .script('text(await tools.exec_command({cmd:"npm test",yield_time_ms:1000}));', "Script running with cell ID 7\n",
+             call="call_long0001")
+     .ran("npm test", "3 passed", 0)
+     .call("wait", {"cell_id": "7", "yield_time_ms": 10000}, "Script completed\nWall time 9.1 seconds\nOutput:\n3 passed")
+     .script('text(await tools.exec_command({cmd:"npm run lint"}));', "1 problem", records=[("npm run lint", "1 problem", 1)])
+     .message("assistant", "The build is fixed."))
+    path = main.save(home)
+
+    # A forked sub-agent begins with its parent's first line and a copy of the parent's items so far.
+    sub = Codex(CODEX_SUB, minute=20).meta("subagent", {"subagent": {"thread_spawn": {
+        "parent_thread_id": CODEX_MAIN, "depth": 1, "agent_nickname": "Atlas", "agent_path": "root/docs",
+        "agent_role": None}}}, parent_thread_id=CODEX_MAIN, forked_from_id=CODEX_MAIN)
+    sub.line("session_meta", main.rows[0]["payload"])
+    for row in main.rows[first_call:first_call + 3]:
+        sub.line(row["type"], row["payload"])
+    (sub.context(approval="never", sandbox="danger-full-access")
+     .message("user", "Read the docs at https://sub.example/guide and report back")
+     .script('text(await tools.exec_command({cmd:"git log -1"}));', "abc123 Fix build")
+     .message("assistant", "Docs read."))
+    sub.save(home)
+
+    review = (Codex(CODEX_REVIEW, minute=40).meta("guardian_review", {"subagent": {"other": "guardian"}},
+                                                  parent_thread_id=CODEX_MAIN)
+              .context(approval="never", sandbox="read-only", model="codex-auto-review")
+              .typed("Assess this action: curl.exe https://reviewed.example/x")
+              .message("assistant", '{"outcome":"allow"}'))
+    review.save(home)
+    return path
