@@ -200,3 +200,26 @@ def test_cursor_database_times_out_of_order(home):
     session, _ = load(home, "cursor")
     assert [e.ts.strftime("%H:%M") for e in session.events] == ["10:00", "10:09", "10:09", "10:05"]
     assert (session.start.strftime("%H:%M"), session.end.strftime("%H:%M")) == ("10:00", "10:09")
+
+
+# Gemini CLI
+
+def test_a_gemini_session_can_be_asked_for_by_the_id_it_is_listed_under(home, capsys):
+    fx.gemini_session(home)
+    assert main(["list", "--home", str(home), "--since", "all", "--utc"]) == 0
+    listed = capsys.readouterr().out.split()[2]
+    assert listed == "92f625c6"
+    assert main(["timeline", listed, "--home", str(home), "--utc"]) == 0
+    assert "Summarise NOTES.md" in capsys.readouterr().out
+    session, _ = load(home, "gemini")
+    assert session.id == "92f625c6-a764-48e3-b922-3766d41f9c4c"
+
+
+def test_a_gemini_session_id_from_inside_the_file_must_match_its_name(home):
+    import json
+    path = fx.gemini_session(home)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["sessionId"] = "0199aaaa-not-the-id-this-file-is-named-for"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    session, _ = load(home, "gemini")
+    assert session.id == "92f625c6"

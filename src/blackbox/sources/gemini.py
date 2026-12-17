@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from ..model import PROMPT, REPLY, WRITE, Event, Session, SessionRef
@@ -12,6 +13,8 @@ from .claude_code import _mtime
 from .common import as_text, iter_jsonl, make_event
 
 AGENT = "Gemini CLI"
+# session-2026-12-06T08-00-92f625c6.json: the time the session began, then the start of its ID.
+_NAME = re.compile(r"session-(?:\d{4}-\d{2}-\d{2}T\d{2}-\d{2}(?:-\d{2})?-)?(.+)")
 
 
 def discover(home: Path, environ: dict) -> list[SessionRef]:
@@ -21,7 +24,8 @@ def discover(home: Path, environ: dict) -> list[SessionRef]:
     refs = []
     for path in sorted(root.glob("*/chats/session-*.json*")):
         if path.suffix in (".json", ".jsonl"):
-            refs.append(SessionRef(AGENT, path.stem.removeprefix("session-"), [path], _mtime(path),
+            # The ID a session is listed under must be the one it can be asked for by.
+            refs.append(SessionRef(AGENT, _NAME.fullmatch(path.stem).group(1), [path], _mtime(path),
                                    {"project": path.parent.parent.name, "home": home}))
     return refs
 
@@ -47,8 +51,8 @@ def parse(ref: SessionRef) -> Session:
             return session
         if isinstance(data, dict):
             meta, messages = data, data.get("messages") if isinstance(data.get("messages"), list) else []
-    if isinstance(meta.get("sessionId"), str):
-        session.id = meta["sessionId"]
+    if isinstance(meta.get("sessionId"), str) and meta["sessionId"].startswith(ref.id):
+        session.id = meta["sessionId"]      # the full ID. The file name holds only its first characters
     session.cwd = _project_path(ref, str(meta.get("projectHash") or ""))
     for msg in messages:
         if not isinstance(msg, dict):
