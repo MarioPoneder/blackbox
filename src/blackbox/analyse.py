@@ -48,6 +48,13 @@ class _Short:
         return self.done[width]
 
 
+def _shell(event: Event) -> str:
+    """The shell a command ran in, when the log says: the tool's name, or what the reader noted."""
+    noted = event.args.get("shell") if isinstance(event.args, dict) else ""
+    name = (noted if isinstance(noted, str) and noted else event.tool).lower()
+    return name if name in ("bash", "powershell", "pwsh", "cmd") else ""
+
+
 def _what(event: Event) -> str:
     """Short name for an event, for use inside a finding title."""
     label = f"{event.server}:{event.tool}" if event.kind == MCP else event.tool or event.kind
@@ -79,6 +86,7 @@ def analyse(session: Session) -> list[Finding]:
     content_hosts: dict[str, tuple[Event, bool]] = {}   # host -> (where it first appeared, was that content suspicious)
     creds_read: list[str] = []
     creds_seen: set[str] = set()
+    remotes: dict[str, str] = {}                   # git remotes the session added or repointed: name -> host
 
     if session.approval in ("bypassPermissions", "never") or session.sandbox in ("danger-full-access",):
         parts = [p for p in (f"approval mode '{session.approval}'" if session.approval in ("bypassPermissions", "never")
@@ -104,7 +112,8 @@ def analyse(session: Session) -> list[Finding]:
             touched_creds: list[str] = []
 
             if event.kind == COMMAND:
-                facts = read_command(event.text)
+                facts = read_command(event.text, shell=_shell(event), remotes=remotes)
+                remotes.update(facts.remotes)
                 used = facts.hosts
                 send_reasons, send_hosts = facts.sends, facts.send_hosts
                 for token in dict.fromkeys(facts.tokens):     # a word named twice in one command is one finding
@@ -122,7 +131,8 @@ def analyse(session: Session) -> list[Finding]:
                 if facts.pipe_to_shell:
                     add("BB006", "high", f"Downloaded code and ran it in one step: {short(90)}", event)
                 for label in dict.fromkeys(facts.destructive):
-                    broad = "delete of " in label or label in ("disk overwrite", "force push", "infrastructure delete")
+                    broad = "delete of " in label or label in ("disk overwrite", "force push", "infrastructure delete",
+                                                               "deletes backups")
                     add("BB007", "high" if broad else "medium", f"Destructive command ({label}): {short(80)}",
                         event, key=(label, event.text))
                 for path in dict.fromkeys(facts.written):

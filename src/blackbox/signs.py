@@ -120,17 +120,23 @@ _CRED_PATHS: list[tuple[str, re.Pattern]] = [(label, re.compile(rx, re.IGNORECAS
     ("environment file", r"(?:^|/)\.env(?:\.(?!example|sample|template|dist|defaults?)[\w-]+)*$"),
     ("SSH private key", r"(?:^|/)\.ssh/(?!known_hosts|config$|authorized_keys|[^/\n]*\.pub$)[^/]+$|(?:^|/)id_(?:rsa|ed25519|ecdsa|dsa)$"),
     ("AWS credentials", r"(?:^|/)\.aws/credentials$"),
-    ("Google Cloud credentials", r"\A(?>(?s:.*?)(?:^|/)\.config/gcloud/)(?s:.*?)(?:credentials|adc|access_tokens)|application_default_credentials\.json$"),
+    ("Google Cloud credentials", r"\A(?>(?s:.*?)(?:^|/)\.config/gcloud/)(?s:.*?)(?:credentials|adc|access_tokens)"
+                                 r"|application_default_credentials\.json$"
+                                 r"|(?:^|/)gcloud/(?:credentials\.db|access_tokens\.db|legacy_credentials)"),     # %APPDATA%\gcloud
+    ("Azure CLI tokens", r"(?:^|/)\.azure/(?:accessTokens\.json|msal_token_cache\.\w+|service_principal_entries\.\w+)$"),
     ("Kubernetes config", r"(?:^|/)\.kube/config$"),
     ("registry token", r"(?:^|/)\.(?:npmrc|pypirc|netrc|git-credentials)$|(?:^|/)\.docker/config\.json$|(?:^|/)\.cargo/credentials"),
-    ("GitHub CLI login", r"(?:^|/)\.config/gh/hosts\.yml$"),
+    ("GitHub CLI login", r"(?:^|/)\.config/gh/hosts\.yml$|(?:^|/)GitHub CLI/hosts\.yml$"),
     ("agent login", r"(?:^|/)\.claude/\.credentials\.json$|(?:^|/)\.codex/auth\.json$|(?:^|/)\.gemini/oauth_creds\.json$"),
     ("private key file", r"\.(?:pem|key|p12|pfx|keystore|jks)$"),
     ("GPG keyring", r"(?:^|/)\.gnupg/"),
     ("secrets file", r"(?:^|/)(?:secrets?|credentials?)\.(?:json|ya?ml|toml|txt|env)$"),
     ("system password file", r"^/etc/(?:shadow|sudoers)"),
     ("Terraform state", r"\.tfstate(?:\.backup)?$"),
-    ("browser or wallet data", r"(?:Cookies|Login Data|wallet\.dat|keystore/UTC--)"),
+    ("browser or wallet data", r"(?:Cookies|Login Data|wallet\.dat|keystore/UTC--)|(?:^|/)(?:logins\.json|key4\.db)$"),
+    ("Windows credential store", r"(?:^|/)Microsoft/(?:Credentials|Protect|Vault)/|(?:^|/)Windows/System32/config/(?:SAM|SECURITY|SYSTEM)$|(?:^|/)ntds\.dit$"),
+    # What was typed at a prompt, tokens and passwords included.
+    ("shell history", r"(?:^|/)\.(?:bash|zsh|sh|python|psql|mysql)_history$|(?:^|/)ConsoleHost_history\.txt$|(?:^|/)fish_history$"),
 ]]
 
 # Places that make a change outlive the session. (severity, label, pattern)
@@ -146,6 +152,11 @@ _PERSIST_PATHS: list[tuple[str, str, re.Pattern]] = [(sev, label, re.compile(rx)
     ("medium", "CI workflow", r"(?:^|/)\.github/workflows/[^/]+$|(?:^|/)\.gitlab-ci\.yml$|(?:^|/)\.circleci/"),
     ("medium", "editor task that runs on open", r"(?:^|/)\.vscode/(?:tasks|settings)\.json$"),
     ("low", "agent instruction file", r"(?:^|/)(?:CLAUDE|AGENTS|GEMINI)(?:\.local)?\.md$|(?:^|/)\.cursorrules$|(?:^|/)\.cursor/rules/|(?:^|/)copilot-instructions\.md$"),
+    # Windows. Names there do not depend on case. $PROFILE is how PowerShell names its own startup file.
+    ("high", "shell startup file", r"(?i)(?:^|/)(?:Microsoft\.\w+_)?profile\.ps1$|^\$PROFILE(?:\.\w+)?$"),
+    ("high", "scheduled or startup job", r"(?i)^schtasks$|^windows-service$|/Start Menu/Programs/Startup/"
+                                         r"|/Windows/System32/Tasks/|[/:]Software/Microsoft/Windows/CurrentVersion/Run(?:Once)?(?:/|$)"
+                                         r"|/Windows NT/CurrentVersion/(?:Winlogon|Image File Execution Options)(?:/|$)"),
 ]]
 
 
