@@ -129,7 +129,9 @@ def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, 
                 f"- Session: `{session.id}`",
                 f"- When: {clock.day(session.start)} to {clock.until(session.start, session.end)} "
                 f"({duration(session.start, session.end) or 'unknown length'})"
-                + (". The log has no times, so this is the file's time" if session.clock == "file" else ""),
+                + (". The log has no times, so this is the file's time" if session.clock == "file" else "")
+                + (". The log times each prompt, not each action, so an action shows the time of its prompt"
+                   if session.clock == "turn" else ""),
                 f"- Project: `{show(session.cwd) or 'unknown'}`"]
         if session.model or session.version:
             out.append(f"- Model and version: {clip(session.model, 60) or 'unknown'}, {clip(session.version, 30) or 'unknown'}")

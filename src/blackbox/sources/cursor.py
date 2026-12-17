@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ..model import PROMPT, REPLY, WRITE, Event, Session, SessionRef
@@ -41,10 +43,11 @@ def parse(ref: SessionRef) -> Session:
     if ref.extra.get("db"):
         return _parse_db(ref)
     session = Session(AGENT, ref.id, list(ref.paths), clock="file")
+    events: list[Event] = []
     for path in ref.paths:
         sub = "subagents" in path.parts
         pending: dict[str, Event] = {}
-        fallback = parse_ts(_mtime(path) or None)
+        turn = None                                         # the time of the prompt that began this turn
         for obj in iter_jsonl(path):
             if obj is None:
                 session.skipped_lines += 1
@@ -61,24 +64,63 @@ def parse(ref: SessionRef) -> Session:
                     continue
                 btype = block.get("type")
                 if btype == "text" and str(block.get("text", "")).strip():
-                    kind = REPLY if obj.get("role") == "assistant" else PROMPT
-                    if kind == REPLY or not sub:
-                        session.add(Event(kind, ts=ts or fallback, text=_user_text(str(block["text"])), sub=sub))
+                    text = str(block["text"])
+                    if obj.get("role") == "assistant":
+                        events.append(Event(REPLY, ts=ts or turn, text=text.strip(), sub=sub))
+                        continue
+                    stamp = _turn_time(text)
+                    if stamp and not ts:
+                        turn = stamp
+                        session.clock = "turn" if session.clock == "file" else session.clock
+                    typed = _user_text(text)
+                    if typed and not sub:                   # a sub-agent's brief is written by an agent
+                        events.append(Event(PROMPT, ts=ts or turn, text=typed))
                 elif btype == "tool_use":
-                    args = block.get("input") if isinstance(block.get("input"), dict) else {}
-                    event = session.add(make_event(str(block.get("name", "")), args, ts=ts or fallback, sub=sub))
+                    event = make_event(str(block.get("name", "")), as_args(block.get("input")), ts=ts or turn, sub=sub)
+                    events.append(event)
                     pending[str(block.get("id"))] = event
                 elif btype == "tool_result":
                     event = pending.get(str(block.get("tool_use_id")))
                     if event is not None and event.kind != WRITE:
                         event.output = as_text(block.get("content"))
+    # What has no time of its own gets the first time the log gives, or failing that the file's.
+    known = next((e.ts for e in events if e.ts), None) or parse_ts(max(map(_mtime, ref.paths), default=0) or None)
+    for event in events:
+        event.ts = event.ts or known
+    if len(ref.paths) > 1 and session.clock != "file" and all(e.ts for e in events):
+        events.sort(key=lambda e: e.ts)                     # stable: weaves sub-agent work into the main timeline
+    for event in events:
+        session.add(event)
     return session
 
 
+_TAG_BLOCK = re.compile(r"<([A-Za-z_][\w-]*)>.*?</\1>", re.DOTALL)
+_STAMP = re.compile(r"<timestamp>\s*(?:[A-Za-z]+,\s*)?([A-Za-z]{3})[a-z]*\.? (\d{1,2}), (\d{4}),? (\d{1,2}):(\d{2})"
+                    r"(?::\d{2})?\s*([AaPp][Mm])?\s*\(UTC\s*(?:([+-])(\d{1,2})(?::?(\d{2}))?)?\)\s*</timestamp>")
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+
 def _user_text(text: str) -> str:
-    """Cursor wraps what the person typed in <user_query> tags."""
+    """What the person typed. Cursor wraps it in <user_query> and puts its own context in other tags beside it."""
     start, end = text.find("<user_query>"), text.find("</user_query>")
-    return text[start + 12:end].strip() if 0 <= start < end else text.strip()
+    if 0 <= start < end:
+        return text[start + 12:end].strip()
+    return _TAG_BLOCK.sub("", text).strip()     # text outside every tag, if any. A message of tags alone is context
+
+
+def _turn_time(text: str) -> datetime | None:
+    """<timestamp>Monday, Dec 14, 2026, 9:05 PM (UTC+1)</timestamp>, which Cursor puts before a prompt."""
+    m = _STAMP.search(text[:2000])
+    if not m:
+        return None
+    month, day, year, hour, minute, half, sign, off_h, off_m = m.groups()
+    try:
+        hour = int(hour) % 12 + (12 if half.lower() == "pm" else 0) if half else int(hour)
+        offset = timedelta(hours=int(off_h or 0), minutes=int(off_m or 0)) * (-1 if sign == "-" else 1)
+        local = datetime(int(year), _MONTHS.index(month.lower()) + 1, int(day), hour, int(minute), tzinfo=timezone(offset))
+        return local.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _connect(db: Path) -> sqlite3.Connection:
@@ -128,9 +170,9 @@ def _parse_db(ref: SessionRef) -> Session:
         conn.close()
     order = [h.get("bubbleId") for h in composer.get("fullConversationHeadersOnly") or [] if isinstance(h, dict)]
     ordered = [bubbles[b] for b in order if b in bubbles] or list(bubbles.values())
-    started = parse_ts(composer.get("createdAt"))
+    ts = parse_ts(composer.get("createdAt"))
     for bubble in ordered:
-        ts = parse_ts(bubble.get("createdAt")) or started
+        ts = parse_ts(bubble.get("createdAt")) or ts       # a bubble with no time of its own follows the one before
         text = str(bubble.get("text") or "").strip()
         tool = bubble.get("toolFormerData") if isinstance(bubble.get("toolFormerData"), dict) else None
         if tool and tool.get("name"):

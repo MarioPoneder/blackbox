@@ -10,16 +10,21 @@ from typing import Iterator
 
 from ..model import COMMAND, FETCH, MCP, READ, SEARCH, SUBAGENT, TOOL, WRITE, Event
 
+# Names are compared in lower case. Claude Code on Windows has a PowerShell tool beside Bash, and Monitor runs a
+# command and watches its output. Cursor's agent writes ReadFile, rg, ApplyPatch and Subagent.
 _SHELL = {"bash", "shell", "shell_command", "exec_command", "local_shell", "local_shell_call", "run_shell_command",
           "run_terminal_cmd", "run_terminal_command", "run_terminal_command_v2", "terminal", "unified_exec",
-          "container.exec"}
-_READ = {"read", "read_file", "read_file_v2", "read_many_files", "view", "view_image", "notebookread"}
+          "container.exec", "powershell", "monitor"}
+_READ = {"read", "read_file", "read_file_v2", "read_many_files", "view", "view_image", "notebookread", "readfile"}
 _WRITE = {"write", "edit", "multiedit", "notebookedit", "write_file", "replace", "edit_file", "edit_file_v2",
-          "strreplace", "search_replace", "apply_patch", "delete", "delete_file", "create_file", "editnotebook"}
+          "strreplace", "search_replace", "apply_patch", "applypatch", "delete", "delete_file", "create_file",
+          "editnotebook"}
 _SEARCH = {"glob", "grep", "ls", "list_directory", "list_dir", "search_file_content", "codebase_search",
-           "grep_search", "file_search", "glob_file_search", "semanticsearch", "toolsearch"}
+           "grep_search", "file_search", "glob_file_search", "semanticsearch", "toolsearch", "rg",
+           "ripgrep_raw_search", "semantic_search_full"}
 _FETCH = {"webfetch", "web_fetch", "fetch", "websearch", "web_search", "google_web_search", "web_search_call"}
-_SUBAGENT = {"task", "agent", "spawn_agent"}
+_SUBAGENT = {"task", "agent", "spawn_agent", "subagent", "task_v2"}
+_PATCH = {"apply_patch", "applypatch"}
 
 _PATH_KEYS = ("file_path", "path", "absolute_path", "notebook_path", "target_file", "targetFile",
               "relativeWorkspacePath", "filePath", "target_notebook")
@@ -116,6 +121,13 @@ def split_mcp(name: str, namespace: str = "") -> tuple[str, str] | None:
 
 def make_event(name: str, args: dict, *, namespace: str = "", **extra) -> Event:
     """Classify one tool call."""
+    if name.lower() in {"calldynamictool", "call_dynamic_tool"} and (args.get("toolName") or args.get("tool_name")):
+        # Cursor wraps some calls: {"namespace": "cursor", "toolName": "WebFetch", "arguments": {...}}.
+        # Its own tools are in the namespace "cursor". Any other namespace is a server that offers the tool.
+        inner = str(args.get("toolName") or args.get("tool_name"))
+        space = str(args.get("namespace") or "")
+        return make_event(inner, as_args(args.get("arguments")),
+                          namespace="" if space in ("", "cursor") else "mcp__" + space, **extra)
     key = name.lower()
     mcp = split_mcp(name, namespace)
     if mcp is None and key in {"callmcptool", "call_mcp_tool"}:
@@ -132,7 +144,7 @@ def make_event(name: str, args: dict, *, namespace: str = "", **extra) -> Event:
         return Event(COMMAND, tool=name, text=command, args=args, **extra)
     if key in _WRITE:
         paths = _paths(args)
-        if key == "apply_patch":
+        if key in _PATCH:
             paths = patch_paths(str(args.get("input") or args.get("patch") or "")) or paths
         return Event(WRITE, tool=name, text=", ".join(paths), paths=paths, args=args, **extra)
     if key in _READ:
