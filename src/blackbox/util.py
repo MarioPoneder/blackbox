@@ -47,10 +47,22 @@ def redact(text: str) -> str:
     return _KEYED.sub(lambda m: m.group(0) if "<redacted" in m.group(2) else m.group(1) + "<redacted>", text)
 
 
+def visible(text: str) -> str:
+    """Show every character a terminal could act on, or a reader could not see, as <U+XXXX>.
+
+    That covers control characters (ESC, CR, LF, TAB and the C1 range), DEL, bidirectional controls, zero-width
+    and other format characters, line separators, private-use characters and lone surrogates. Text from a log
+    passes through here before it reaches a terminal or a Markdown report, so it cannot move the cursor, erase
+    a line, reorder what is shown or stop the report from being written.
+    """
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() else f"<U+{ord(c):04X}>" for c in text)
+
+
 def clip(text: str, width: int = 110) -> str:
     """One line, redacted, cut to width. Control characters are shown, never passed to the terminal."""
-    text = redact(" ".join(text.split()))
-    text = "".join(c if c.isprintable() else f"\\u{ord(c):04x}" for c in text)
+    text = visible(redact(" ".join(text.split())))
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
@@ -98,10 +110,15 @@ class PathDisplay:
         self.home = str(home).rstrip("/")
 
     def __call__(self, p: Path | str) -> str:
-        s = "".join(c if c.isprintable() else "?" for c in str(p))
+        """One path. Under home it is shown as ~/code/shop."""
+        s = str(p)
         if self.home and (s == self.home or s.startswith(self.home + "/")):
-            return "~" + s[len(self.home):]
-        return s
+            return "~" + visible(s[len(self.home):])
+        return visible(s)
 
     def text(self, s: str) -> str:
+        """Free text, such as a command. Only the home folder is replaced. The rest is left as it was typed.
+
+        The text is expected to have been through clip() or visible() already.
+        """
         return s.replace(self.home + "/", "~/") if self.home else s
