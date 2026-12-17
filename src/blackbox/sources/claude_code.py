@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ..model import PROMPT, REPLY, TOOL, WRITE, Event, Session, SessionRef
 from ..util import parse_ts
-from .common import as_args, as_text, iter_jsonl, make_event
+from .common import as_args, as_text, iter_jsonl, make_event, tolerant
 
 AGENT = "Claude Code"
 
@@ -46,57 +46,58 @@ def parse(ref: SessionRef) -> Session:
     events: list[Event] = []
     for path in ref.paths:
         pending: dict[str, Event] = {}
-        for obj in iter_jsonl(path):
+        for obj in iter_jsonl(path, session.problems):
             if obj is None:
                 session.skipped_lines += 1
                 continue
-            uuid = obj.get("uuid")
-            if isinstance(uuid, str):
-                if uuid in seen:
+            with tolerant(session):
+                uuid = obj.get("uuid")
+                if isinstance(uuid, str):
+                    if uuid in seen:
+                        continue
+                    seen.add(uuid)
+                kind = obj.get("type")
+                if kind not in ("user", "assistant"):
                     continue
-                seen.add(uuid)
-            kind = obj.get("type")
-            if kind not in ("user", "assistant"):
-                continue
-            ts = parse_ts(obj.get("timestamp"))
-            sub = bool(obj.get("isSidechain"))
-            session.cwd = session.cwd or str(obj.get("cwd") or "")
-            session.version = session.version or str(obj.get("version") or "")
-            mode = obj.get("permissionMode")
-            if isinstance(mode, str) and mode and (mode in ("bypassPermissions", "auto") or not session.approval):
-                session.approval = mode  # keeps the loosest mode the session ever ran in
-            message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
-            content = message.get("content")
-            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
-            if not isinstance(blocks, list):
-                continue
-            if kind == "assistant" and isinstance(message.get("model"), str) and not message["model"].startswith("<"):
-                session.model = message["model"]
-            for block in blocks:
-                if not isinstance(block, dict):
+                ts = parse_ts(obj.get("timestamp"))
+                sub = bool(obj.get("isSidechain"))
+                session.cwd = session.cwd or str(obj.get("cwd") or "")
+                session.version = session.version or str(obj.get("version") or "")
+                mode = obj.get("permissionMode")
+                if isinstance(mode, str) and mode and (mode in ("bypassPermissions", "auto") or not session.approval):
+                    session.approval = mode  # keeps the loosest mode the session ever ran in
+                message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+                content = message.get("content")
+                blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+                if not isinstance(blocks, list):
                     continue
-                btype = block.get("type")
-                if btype == "text" and str(block.get("text", "")).strip():
-                    text = str(block["text"]).strip()
-                    if kind == "assistant":
-                        events.append(Event(REPLY, ts=ts, text=text, sub=sub))
-                    elif not sub and not obj.get("isMeta") and not obj.get("isCompactSummary"):
-                        source = _not_typed(obj)
-                        if source:      # Claude Code put this text there, for example when a background task ended
-                            events.append(Event(TOOL, ts=ts, tool=source, text="", output=text))
-                        else:
-                            events.append(Event(PROMPT, ts=ts, text=text))
-                elif btype == "tool_use" and kind == "assistant":
-                    event = make_event(str(block.get("name", "")), as_args(block.get("input")), ts=ts, sub=sub)
-                    events.append(event)
-                    if isinstance(block.get("id"), str):
-                        pending[block["id"]] = event
-                elif btype == "tool_result" and kind == "user":
-                    event = pending.get(str(block.get("tool_use_id")))
-                    if event is not None:
-                        event.error = bool(block.get("is_error"))
-                        # What a write tool returns is the agent's own text, not something it read.
-                        event.output = None if event.kind == WRITE else as_text(block.get("content"))
+                if kind == "assistant" and isinstance(message.get("model"), str) and not message["model"].startswith("<"):
+                    session.model = message["model"]
+                for block in blocks:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "text" and str(block.get("text", "")).strip():
+                        text = str(block["text"]).strip()
+                        if kind == "assistant":
+                            events.append(Event(REPLY, ts=ts, text=text, sub=sub))
+                        elif not sub and not obj.get("isMeta") and not obj.get("isCompactSummary"):
+                            source = _not_typed(obj)
+                            if source:      # Claude Code put this text there, for example when a background task ended
+                                events.append(Event(TOOL, ts=ts, tool=source, text="", output=text))
+                            else:
+                                events.append(Event(PROMPT, ts=ts, text=text))
+                    elif btype == "tool_use" and kind == "assistant":
+                        event = make_event(str(block.get("name", "")), as_args(block.get("input")), ts=ts, sub=sub)
+                        events.append(event)
+                        if isinstance(block.get("id"), str):
+                            pending[block["id"]] = event
+                    elif btype == "tool_result" and kind == "user":
+                        event = pending.get(str(block.get("tool_use_id")))
+                        if event is not None:
+                            event.error = bool(block.get("is_error"))
+                            # What a write tool returns is the agent's own text, not something it read.
+                            event.output = None if event.kind == WRITE else as_text(block.get("content"))
     if len(ref.paths) > 1 and all(e.ts for e in events):
         events.sort(key=lambda e: e.ts)  # stable: weaves sub-agent work into the main timeline
     for event in events:

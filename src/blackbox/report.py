@@ -93,7 +93,30 @@ def _stat_line(session: Session, quote=str) -> str:
         parts.append(_plural(len(s["hosts"]), "remote host"))
     if session.unread_scripts:
         parts.append(_plural(session.unread_scripts, "script") + " not followed")
+    if session.skipped_lines:
+        parts.append(_plural(session.skipped_lines, "line") + " not read")
     return " · ".join(parts)
+
+
+def not_read(sessions: list[Session], unread: list[Session], problems: list[str], show: PathDisplay) -> list[str]:
+    """One line for each thing that could not be read: an agent's folder, a whole log, or lines of a log.
+
+    An empty list means every log that was found was read to its end. Anything else means the report has a
+    gap, and a gap is where an incident can hide.
+    """
+    out = [clip(p, 160) for p in problems]
+    for s in [*unread, *sessions]:
+        name = f"{s.agent} {_id(s)}"
+        out += [f"{name}: {show.text(clip(p, 160))}" for p in s.problems]
+        if s.skipped_lines:
+            out.append(f"{name}: {_plural(s.skipped_lines, 'line')} could not be read")
+    return out
+
+
+def _gap_note(gaps: list[str]) -> str:
+    one = len(gaps) == 1
+    return (f"Not all of the logs could be read. {_plural(len(gaps), 'gap')} {'is' if one else 'are'} listed at the "
+            f"end, and this report says nothing about what is in {'it' if one else 'them'}.")
 
 
 def _counts(findings: list[Finding]) -> str:
@@ -110,9 +133,11 @@ def _header(session: Session, clock: Clock, show: PathDisplay) -> str:
     return "  ".join(b for b in bits if b)
 
 
-def render_text(results: list[tuple[Session, list[Finding]]], clock: Clock, show: PathDisplay, scope: str) -> str:
+def render_text(results: list[tuple[Session, list[Finding]]], clock: Clock, show: PathDisplay, scope: str,
+                gaps: list[str] | tuple = ()) -> str:
     everything = [f for _, fs in results for f in fs]
-    out = [f"blackbox {__version__}: {_plural(len(results), 'session')} {scope} · {_counts(everything)}", ""]
+    out = [f"blackbox {__version__}: {_plural(len(results), 'session')} {scope} · {_counts(everything)}"]
+    out += [_gap_note(list(gaps)), ""] if gaps else [""]
     quiet = 0
     for session, findings in results:
         if not findings:
@@ -133,16 +158,22 @@ def render_text(results: list[tuple[Session, list[Finding]]], clock: Clock, show
         out.append(f"{_plural(len(unread), 'session')} with no findings ran scripts blackbox could not follow, so "
                    f"commands may be missing there: {', '.join(_id(s) for s in unread[:6])}"
                    + (f" and {len(unread) - 6} more" if len(unread) > 6 else ""))
-    if not results:
+    if not results and not gaps:
         out.append("No sessions found. Try --since all, or --home to read another home folder.")
+    if gaps:
+        out += ["", "Could not be read:"] + [f"  {line}" for line in gaps[:20]]
+        out += [f"  and {len(gaps) - 20} more: --format json lists them all"] if len(gaps) > 20 else []
     return "\n".join(out).rstrip() + "\n"
 
 
-def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, show: PathDisplay, scope: str) -> str:
+def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, show: PathDisplay, scope: str,
+                    gaps: list[str] | tuple = ()) -> str:
     everything = [f for _, fs in results for f in fs]
     out = ["# blackbox report", "",
            f"blackbox {__version__}. {_plural(len(results), 'session')} {scope}. {_counts(everything).capitalize()}.",
            f"Times are {'UTC' if clock.utc else 'local'}.", ""]
+    if gaps:
+        out += [f"**{_gap_note(list(gaps))}**", ""]
     for session, findings in results:
         s = stats(session)
         out += [f"## {session.agent} {code(_id(session))}", "",
@@ -164,6 +195,7 @@ def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, 
                    + (f" and {len(session.paths) - 3} more" if len(session.paths) > 3 else ""))
         if session.skipped_lines:
             out.append(f"- Lines skipped because they could not be read: {session.skipped_lines}")
+        out += [f"- Not read: {code(show.text(clip(p, 160)))}" for p in session.problems]
         if session.unread_scripts:
             out.append(f"- Scripts not followed: {session.unread_scripts}. Each ran tools in a way blackbox cannot read "
                        f"from its text, so commands may be missing here. {code('blackbox timeline ' + _id(session))} shows them")
@@ -197,17 +229,23 @@ def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, 
     used = sorted({f.rule for f in everything})
     if used:
         out += ["## Rules", ""] + [f"- {r}: {RULES[r]}" for r in used] + [""]
+    if gaps:
+        out += ["## Could not be read", ""] + [f"- {code(line)}" for line in gaps] + [""]
     return "\n".join(out).rstrip() + "\n"
 
 
-def to_dict(results: list[tuple[Session, list[Finding]]], clock: Clock, show: PathDisplay) -> dict:
+def to_dict(results: list[tuple[Session, list[Finding]]], clock: Clock, show: PathDisplay,
+            gaps: list[str] | tuple = ()) -> dict:
     return {
         "tool": "blackbox", "version": __version__,
+        # False when a log, or part of one, could not be read. `not_read` says which.
+        "complete": not gaps, "not_read": list(gaps),
         "sessions": [{
             "agent": s.agent, "id": redact(s.id), "project": show(s.cwd), "model": redact(s.model),
             "agent_version": redact(s.version), "approval": redact(s.approval), "sandbox": redact(s.sandbox), "clock": s.clock,
             "start": clock.iso(s.start), "end": clock.iso(s.end),
             "logs": [show(p) for p in s.paths], "skipped_lines": s.skipped_lines, "unread_scripts": s.unread_scripts,
+            "problems": [show.text(redact(p)) for p in s.problems],
             "stats": stats(s),
             "findings": [{"rule": f.rule, "severity": f.severity.value, "time": clock.iso(f.ts),
                           "title": show.text(redact(f.title)), "evidence": show.text(redact(f.evidence)),

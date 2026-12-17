@@ -11,7 +11,7 @@ from pathlib import Path
 from ..model import PROMPT, REPLY, WRITE, Event, Session, SessionRef
 from ..util import parse_ts
 from .claude_code import _mtime
-from .common import as_args, as_text, iter_jsonl, make_event
+from .common import as_args, as_text, iter_jsonl, make_event, tolerant
 
 AGENT = "Cursor"
 _DB_PLACES = (
@@ -34,8 +34,13 @@ def discover(home: Path, environ: dict) -> list[SessionRef]:
     for place in _DB_PLACES:
         db = home / place
         if db.is_file():
-            for sid in _composer_ids(db):
-                refs.setdefault(sid, SessionRef(AGENT, sid, [db], _mtime(db), {"db": True}))
+            try:
+                for sid in _composer_ids(db):
+                    refs.setdefault(sid, SessionRef(AGENT, sid, [db], _mtime(db), {"db": True}))
+            except sqlite3.Error as exc:
+                # Listed as one session that could not be read, so that the chats in it are not simply absent.
+                refs.setdefault(db.name, SessionRef(AGENT, db.name, [db], _mtime(db),
+                                                    {"db": True, "problem": f"could not read {db.name}: {type(exc).__name__}"}))
     return list(refs.values())
 
 
@@ -48,41 +53,42 @@ def parse(ref: SessionRef) -> Session:
         sub = "subagents" in path.parts
         pending: dict[str, Event] = {}
         turn = None                                         # the time of the prompt that began this turn
-        for obj in iter_jsonl(path):
+        for obj in iter_jsonl(path, session.problems):
             if obj is None:
                 session.skipped_lines += 1
                 continue
-            ts = next((t for t in (parse_ts(obj.get(k)) for k in ("timestamp_ms", "created_at_ms", "timestamp")) if t),
-                      None)
-            if ts:
-                session.clock = "log"
-            message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
-            content = message.get("content")
-            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
-            for block in blocks if isinstance(blocks, list) else []:
-                if not isinstance(block, dict):
-                    continue
-                btype = block.get("type")
-                if btype == "text" and str(block.get("text", "")).strip():
-                    text = str(block["text"])
-                    if obj.get("role") == "assistant":
-                        events.append(Event(REPLY, ts=ts or turn, text=text.strip(), sub=sub))
+            with tolerant(session):
+                ts = next((t for t in (parse_ts(obj.get(k)) for k in ("timestamp_ms", "created_at_ms", "timestamp")) if t),
+                          None)
+                if ts:
+                    session.clock = "log"
+                message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+                content = message.get("content")
+                blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+                for block in blocks if isinstance(blocks, list) else []:
+                    if not isinstance(block, dict):
                         continue
-                    stamp = _turn_time(text)
-                    if stamp and not ts:
-                        turn = stamp
-                        session.clock = "turn" if session.clock == "file" else session.clock
-                    typed = _user_text(text)
-                    if typed and not sub:                   # a sub-agent's brief is written by an agent
-                        events.append(Event(PROMPT, ts=ts or turn, text=typed))
-                elif btype == "tool_use":
-                    event = make_event(str(block.get("name", "")), as_args(block.get("input")), ts=ts or turn, sub=sub)
-                    events.append(event)
-                    pending[str(block.get("id"))] = event
-                elif btype == "tool_result":
-                    event = pending.get(str(block.get("tool_use_id")))
-                    if event is not None and event.kind != WRITE:
-                        event.output = as_text(block.get("content"))
+                    btype = block.get("type")
+                    if btype == "text" and str(block.get("text", "")).strip():
+                        text = str(block["text"])
+                        if obj.get("role") == "assistant":
+                            events.append(Event(REPLY, ts=ts or turn, text=text.strip(), sub=sub))
+                            continue
+                        stamp = _turn_time(text)
+                        if stamp and not ts:
+                            turn = stamp
+                            session.clock = "turn" if session.clock == "file" else session.clock
+                        typed = _user_text(text)
+                        if typed and not sub:                   # a sub-agent's brief is written by an agent
+                            events.append(Event(PROMPT, ts=ts or turn, text=typed))
+                    elif btype == "tool_use":
+                        event = make_event(str(block.get("name", "")), as_args(block.get("input")), ts=ts or turn, sub=sub)
+                        events.append(event)
+                        pending[str(block.get("id"))] = event
+                    elif btype == "tool_result":
+                        event = pending.get(str(block.get("tool_use_id")))
+                        if event is not None and event.kind != WRITE:
+                            event.output = as_text(block.get("content"))
     # What has no time of its own gets the first time the log gives, or failing that the file's.
     known = next((e.ts for e in events if e.ts), None) or parse_ts(max(map(_mtime, ref.paths), default=0) or None)
     for event in events:
@@ -141,30 +147,33 @@ def _range(conn: sqlite3.Connection, prefix: str):
 
 
 def _composer_ids(db: Path) -> list[str]:
+    """Every chat in the database. A database that has no chat table has no chats; any other failure is raised."""
+    conn = _connect(db)
     try:
-        conn = _connect(db)
-        try:
-            rows = conn.execute("SELECT key FROM cursorDiskKV WHERE key >= 'composerData:' AND key < 'composerData;'")
-            return [key.split(":", 1)[1] for (key,) in rows]
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return []
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cursorDiskKV'").fetchone():
+            return []
+        rows = conn.execute("SELECT key FROM cursorDiskKV WHERE key >= 'composerData:' AND key < 'composerData;'")
+        return [key.split(":", 1)[1] for (key,) in rows if isinstance(key, str)]
+    finally:
+        conn.close()
 
 
 def _parse_db(ref: SessionRef) -> Session:
     session = Session(AGENT, ref.id, list(ref.paths))
+    if ref.extra.get("problem"):
+        session.problems.append(str(ref.extra["problem"]))
+        return session
     try:
         conn = _connect(ref.paths[0])
-    except sqlite3.Error:
-        session.skipped_lines += 1
+    except sqlite3.Error as exc:
+        session.problems.append(f"could not read {ref.paths[0].name}: {type(exc).__name__}")
         return session
     try:
         row = conn.execute("SELECT value FROM cursorDiskKV WHERE key = ?", (f"composerData:{ref.id}",)).fetchone()
         composer = _load(row[0]) if row else {}
         bubbles = {key.rsplit(":", 1)[1]: _load(value) for key, value in _range(conn, f"bubbleId:{ref.id}:")}
-    except sqlite3.Error:
-        session.skipped_lines += 1
+    except sqlite3.Error as exc:
+        session.problems.append(f"could not read {ref.paths[0].name}: {type(exc).__name__}")
         return session
     finally:
         conn.close()
@@ -172,24 +181,25 @@ def _parse_db(ref: SessionRef) -> Session:
     ordered = [bubbles[b] for b in order if b in bubbles] or list(bubbles.values())
     ts = parse_ts(composer.get("createdAt"))
     for bubble in ordered:
-        ts = parse_ts(bubble.get("createdAt")) or ts       # a bubble with no time of its own follows the one before
-        text = str(bubble.get("text") or "").strip()
-        tool = bubble.get("toolFormerData") if isinstance(bubble.get("toolFormerData"), dict) else None
-        if tool and tool.get("name"):
-            args = as_args(tool.get("rawArgs")) or as_args(tool.get("params"))
-            event = session.add(make_event(str(tool["name"]), args, ts=ts))
-            event.error = tool.get("status") == "error"
-            if event.kind != WRITE and tool.get("result"):
-                result = tool["result"]
-                event.output = as_text(_load(result) or result)
-        elif text:
-            session.add(Event(PROMPT if bubble.get("type") == 1 else REPLY, ts=ts, text=text))
+        with tolerant(session):
+            ts = parse_ts(bubble.get("createdAt")) or ts   # a bubble with no time of its own follows the one before
+            text = str(bubble.get("text") or "").strip()
+            tool = bubble.get("toolFormerData") if isinstance(bubble.get("toolFormerData"), dict) else None
+            if tool and tool.get("name"):
+                args = as_args(tool.get("rawArgs")) or as_args(tool.get("params"))
+                event = session.add(make_event(str(tool["name"]), args, ts=ts))
+                event.error = tool.get("status") == "error"
+                if event.kind != WRITE and tool.get("result"):
+                    result = tool["result"]
+                    event.output = as_text(_load(result) or result)
+            elif text:
+                session.add(Event(PROMPT if bubble.get("type") == 1 else REPLY, ts=ts, text=text))
     return session
 
 
 def _load(value: object) -> dict:
     try:
         data = json.loads(value) if isinstance(value, (str, bytes)) else None
-    except ValueError:
+    except (ValueError, RecursionError):
         data = None
     return data if isinstance(data, dict) else {}

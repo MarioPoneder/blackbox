@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
+import stat
 from pathlib import Path
-from typing import Iterator
+from typing import BinaryIO, Iterator
 
-from ..model import COMMAND, FETCH, MCP, READ, SEARCH, SUBAGENT, TOOL, WRITE, Event
+from ..model import COMMAND, FETCH, MCP, READ, SEARCH, SUBAGENT, TOOL, WRITE, Event, Session
+
+# A log is written by the agent, on a machine the agent controls, so its size and shape are not to be trusted.
+MAX_LINE = 64_000_000       # bytes of one line. The longest line seen in real logs is about 8 MB
+MAX_FILE = 16_000_000_000   # bytes read from one log. The largest real one seen is about 1 GB
+MAX_WHOLE = 256_000_000     # bytes of a log that is one JSON document and has to be read whole
+_DEPTH = 60                 # lists inside lists in message content. Deeper than this is not a message
 
 # Names are compared in lower case. Claude Code on Windows has a PowerShell tool beside Bash, and Monitor runs a
 # command and watches its output. Cursor's agent writes ReadFile, rg, ApplyPatch and Subagent.
@@ -31,39 +39,101 @@ _PATH_KEYS = ("file_path", "path", "absolute_path", "notebook_path", "target_fil
 _PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.MULTILINE)
 
 
-def iter_jsonl(path: Path) -> Iterator[dict | None]:
-    """Each line as a dict. A line that cannot be read yields None so the caller can count it."""
+def open_log(path: Path) -> BinaryIO:
+    """Open a log to read its bytes. Only a regular file is opened.
+
+    Anything can sit where a log should be. Opening a FIFO waits until someone writes to it, and a link to
+    /dev/zero never ends. Either would stop a scan without an error.
+    """
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
     try:
-        with path.open(encoding="utf-8", errors="replace") as fh:
-            for line in fh:
+        regular = stat.S_ISREG(os.fstat(fd).st_mode)
+    except OSError:
+        os.close(fd)
+        raise
+    if not regular:
+        os.close(fd)
+        raise OSError("not a regular file")
+    return os.fdopen(fd, "rb")
+
+
+def read_problem(path: Path, exc: BaseException) -> str:
+    """One line for the report about a log that could not be read. The file is named without its folder."""
+    reason = "it is not a regular file" if str(exc) == "not a regular file" else type(exc).__name__
+    return f"could not read {path.name}: {reason}"
+
+
+def iter_jsonl(path: Path, problems: list[str] | None = None) -> Iterator[dict | None]:
+    """Each line as a dict. A line that cannot be read yields None so the caller can count it.
+
+    A file that cannot be opened, or is larger than a log can be, is noted in `problems`, so that a session
+    which seems empty is not taken for one where nothing happened.
+    """
+    problems = [] if problems is None else problems
+    try:
+        with open_log(path) as fh:
+            read, first = 0, True
+            while read <= MAX_FILE:
+                line = fh.readline(MAX_LINE + 1)
+                if not line:
+                    return
+                read += len(line)
+                if len(line) > MAX_LINE and not line.endswith(b"\n"):
+                    while line and not line.endswith(b"\n") and read <= MAX_FILE:     # pass over the rest of it
+                        line = fh.readline(1 << 20)
+                        read += len(line)
+                    yield None      # too long to hold in memory: counted like any other line that cannot be read
+                    continue
+                if first:
+                    line, first = line.removeprefix(b"\xef\xbb\xbf"), False    # a byte order mark is not content
                 if not line.strip():
                     continue
                 try:
-                    obj = json.loads(line)
-                except ValueError:
+                    obj = json.loads(line.decode("utf-8", errors="replace"))
+                except (ValueError, RecursionError):
                     yield None
                     continue
                 yield obj if isinstance(obj, dict) else None
-    except OSError:
-        return
+            problems.append(f"{path.name} is larger than {MAX_FILE // 1_000_000_000} GB: the rest was not read")
+    except OSError as exc:
+        problems.append(read_problem(path, exc))
 
 
-def as_text(value: object) -> str:
+class tolerant:
+    """Wraps the reading of one record. A record that breaks the reader is skipped and counted.
+
+    One line written to crash a reader would otherwise hide every line after it, and every other session.
+    """
+
+    def __init__(self, session: Session):
+        self.session = session
+
+    def __enter__(self) -> "tolerant":
+        return self
+
+    def __exit__(self, kind, exc, tb) -> bool:
+        if kind is None or not issubclass(kind, Exception):
+            return False
+        self.session.skipped_lines += 1
+        return True
+
+
+def as_text(value: object, depth: int = 0) -> str:
     """Flatten the shapes agents use for message and result content into plain text."""
-    if value is None:
+    if value is None or depth > _DEPTH:
         return ""
     if isinstance(value, str):
         return value
     if isinstance(value, list):
-        return "\n".join(t for t in (as_text(v) for v in value) if t)
+        return "\n".join(t for t in (as_text(v, depth + 1) for v in value) if t)
     if isinstance(value, dict):
         for key in ("text", "output", "content", "stdout", "result", "response", "functionResponse"):
             if key in value:
-                text = as_text(value[key])
+                text = as_text(value[key], depth + 1)
                 if key == "stdout" and value.get("stderr"):
-                    text += "\n" + as_text(value["stderr"])
+                    text += "\n" + as_text(value["stderr"], depth + 1)
                 return text
-        return json.dumps(value, ensure_ascii=False)
+        return _compact(value)
     return str(value)
 
 
@@ -74,7 +144,7 @@ def as_args(value: object) -> dict:
     if isinstance(value, str) and value.strip():
         try:
             parsed = json.loads(value)
-        except ValueError:
+        except (ValueError, RecursionError):
             return {"input": value}
         return parsed if isinstance(parsed, dict) else {"input": parsed}
     return {}
@@ -177,5 +247,5 @@ def _paths(args: dict) -> list[str]:
 def _compact(args: dict) -> str:
     try:
         return json.dumps(args, ensure_ascii=False, separators=(",", ":")) if args else ""
-    except (TypeError, ValueError):
-        return str(args)
+    except (TypeError, ValueError, RecursionError):
+        return "<arguments nested too deeply to show>"

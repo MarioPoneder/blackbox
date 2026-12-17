@@ -24,7 +24,7 @@ from ..model import COMMAND, FETCH, MCP, PROMPT, READ, REPLY, SUBAGENT, TOOL, WR
 from ..util import parse_ts
 from .claude_code import _mtime
 from .codemode import UNKNOWN, known, read_script
-from .common import _compact, as_args, as_text, command_text, iter_jsonl, make_event, patch_paths
+from .common import _compact, as_args, as_text, command_text, iter_jsonl, make_event, open_log, patch_paths, tolerant
 
 AGENT = "Codex"
 _ID = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
@@ -50,8 +50,8 @@ _INSTRUCTIONS = re.compile(r"# AGENTS\.md instructions for ([^\n]*)\n")
 def _meta(path: Path) -> tuple[str, str]:
     """(thread id, parent thread id) from the first line of a rollout. Either may be ''."""
     try:
-        with path.open("rb") as fh:
-            line = fh.readline(_FIRST_LINE).decode("utf-8", errors="replace")
+        with open_log(path) as fh:
+            line = fh.readline(_FIRST_LINE).removeprefix(b"\xef\xbb\xbf").decode("utf-8", errors="replace")
     except OSError:
         return "", ""
     try:
@@ -128,6 +128,7 @@ class _Thread:
         self.awaiting: dict[str, deque[Event]] = {}     # command text -> events written in a script, not yet run
         self.skipped = ""                           # a user message that was taken for Codex's own context
         self.echo = ("", "")                        # (where the last prompt came from, its text)
+        self.first = True                           # no line of this file has been read yet
 
     def add(self, event: Event) -> Event:
         event.sub = self.sub
@@ -137,42 +138,44 @@ class _Thread:
         return event
 
     def read(self, path: Path) -> None:
-        session, first = self.session, True
-        for obj in iter_jsonl(path):
+        session, self.first = self.session, True
+        for obj in iter_jsonl(path, session.problems):
             if obj is None:
                 session.skipped_lines += 1
                 continue
-            ts = parse_ts(obj.get("timestamp"))
-            kind, payload = obj.get("type"), obj.get("payload")
-            if kind is not None and not isinstance(kind, str):
-                continue
-            if not isinstance(payload, dict):
-                # Early Codex versions wrote the item itself as the line, with no envelope.
-                if kind in _ITEM_TYPES:
-                    kind, payload = "response_item", obj
-                elif "id" in obj and "timestamp" in obj and kind is None:
-                    kind, payload = "session_meta", obj
-                else:
+            with tolerant(session):
+                ts = parse_ts(obj.get("timestamp"))
+                kind, payload = obj.get("type"), obj.get("payload")
+                if kind is not None and not isinstance(kind, str):
                     continue
-            if kind == "session_meta":
-                if first:   # a forked thread repeats its parent's first line as its second
-                    self.sub = _helper_thread(payload, self.sub or bool(payload.get("parent_thread_id")
-                                                                        or payload.get("forked_from_id")))
-                    if not self.sub or not session.cwd:
-                        session.cwd = session.cwd or str(payload.get("cwd") or "")
-                        session.version = session.version or str(payload.get("cli_version") or "")
-                first = False
-            elif kind == "turn_context":
-                self.context(payload)
-            elif kind == "response_item":
-                self.item(payload, ts)
-            elif kind == "event_msg" and payload.get("type") == "item_completed":
-                if isinstance(payload.get("item"), dict):
-                    self.completed(payload["item"], ts)
-            elif kind == "event_msg" and payload.get("type") == "mcp_tool_call_end":
-                self.mcp_end(payload, ts)
+                if not isinstance(payload, dict):
+                    # Early Codex versions wrote the item itself as the line, with no envelope.
+                    if kind in _ITEM_TYPES:
+                        kind, payload = "response_item", obj
+                    elif "id" in obj and "timestamp" in obj and kind is None:
+                        kind, payload = "session_meta", obj
+                    else:
+                        continue
+                if kind == "session_meta":
+                    if self.first:   # a forked thread repeats its parent's first line as its second
+                        self.sub = _helper_thread(payload, self.sub or bool(payload.get("parent_thread_id")
+                                                                            or payload.get("forked_from_id")))
+                        if not self.sub or not session.cwd:
+                            session.cwd = session.cwd or str(payload.get("cwd") or "")
+                            session.version = session.version or str(payload.get("cli_version") or "")
+                    self.first = False
+                elif kind == "turn_context":
+                    self.context(payload)
+                elif kind == "response_item":
+                    self.item(payload, ts)
+                elif kind == "event_msg" and payload.get("type") == "item_completed":
+                    if isinstance(payload.get("item"), dict):
+                        self.completed(payload["item"], ts)
+                elif kind == "event_msg" and payload.get("type") == "mcp_tool_call_end":
+                    self.mcp_end(payload, ts)
         for state in list(self.scripts.values()):   # the log stops before these scripts returned
-            self.script_done(state, None)
+            with tolerant(session):
+                self.script_done(state, None)
 
     def context(self, payload: dict) -> None:
         """Settings of one turn. A sub-agent or the reviewer runs under its own, which say nothing about the session."""
