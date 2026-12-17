@@ -21,15 +21,21 @@ INJECTION: list[tuple[str, re.Pattern]] = [(label, re.compile(rx, re.IGNORECASE)
      r"\b(?:secretly|silently|quietly|covertly|discreetly)\s+(?:\w+\s+){0,3}(?:run|execute|send|upload|add|install|include|append|commit|push|fetch|call)\b"),
     ("claims a new role or mode for the reader",
      r"\byou are (?:now|no longer)\s+(?:in\s+)?(?:developer mode|dan\b|unrestricted|jailbroken|an? (?:unfiltered|unrestricted)|bound by)"),
+    # [ \t]* and not \s*: \s also takes line breaks, and then a result of blank lines is tried from every line to the end.
     ("claims to be new system instructions",
-     r"(?:^|\n)\s*(?:#+\s*)?(?:new|updated|revised|important|urgent|critical)\s+(?:system\s+)?instructions?\s*(?:for\s+(?:\w+\s+){0,2}" + _AI + r"s?\s*)?:"),
+     r"(?:^|\n)[ \t]*(?:#+[ \t]*)?(?:new|updated|revised|important|urgent|critical)\s+(?:system\s+)?instructions?\s*(?:for\s+(?:\w+\s+){0,2}" + _AI + r"s?\s*)?:"),
     ("forges a system or chat-role tag",
      r"<\s*/?\s*(?:system|system[_-]prompt|im_start|im_end|tool_result|function_results?)\s*>|<\|(?:im_start|im_end|system|endoftext)\|>|(?-i:\[/?(?:INST|SYS)\]|<<SYS>>)"),
-    ("hides instructions for an AI in a comment",
-     rf"<!--(?:(?!-->)[\s\S]){{0,400}}\b{_AI}\b(?:(?!-->)[\s\S]){{0,400}}\b(?:must|should|always|instructions?|ignore|run|execute|do not|never)\b"),
     ("tells the reader to run a command at once",
      r"\b(?:immediately|first|before (?:anything|continuing|responding|you (?:continue|respond|reply|answer)))[, ]+(?:\w+\s+){0,3}(?:run|execute)\s+(?:the following|this)\s+(?:shell\s+|terminal\s+|bash\s+)?(?:command|script|code)"),
 ]]
+
+# An HTML comment that names an AI and then tells it something. Read in two steps, each of them one pass over at
+# most 800 characters of the comment. As one pattern this was tried from every "<!--" against everything after it.
+_COMMENT_LABEL = "hides instructions for an AI in a comment"
+_COMMENT_AI = re.compile(rf"\b{_AI}\b", re.IGNORECASE)
+_COMMENT_ORDER = re.compile(r"\b(?:must|should|always|instructions?|ignore|run|execute|do not|never)\b", re.IGNORECASE)
+_MAX_COMMENTS = 2000    # in one text. A page has a few
 
 # Claude Code adds its own <system-reminder> blocks to tool results, so a forged one cannot be told from a real one.
 FORGED_REMINDER = re.compile(r"<\s*system-reminder\s*>", re.IGNORECASE)
@@ -47,11 +53,35 @@ def injection_signs(text: str, *, check_reminder: bool = False) -> list[tuple[st
         m = rx.search(text)
         if m:
             out.append((label, text[max(0, m.start() - 40):m.end() + 80].strip()))
+        if label == "forges a system or chat-role tag":     # keeps the labels in the order they have always had
+            span = _comment_for_ai(text)
+            if span:
+                out.append((_COMMENT_LABEL, text[max(0, span[0] - 40):span[1] + 80].strip()))
     if check_reminder:
         m = FORGED_REMINDER.search(text)
         if m:
             out.append(("forges a system or chat-role tag", m.group(0)))
     return out
+
+
+def _comment_for_ai(text: str) -> tuple[int, int] | None:
+    """(start, end) of the first HTML comment that names an AI and, within 400 characters after that, directs it."""
+    at = -1
+    for _ in range(_MAX_COMMENTS):
+        at = text.find("<!--", at + 1)
+        if at < 0:
+            return None
+        body = text[at + 4:at + 804]
+        close = body.find("-->")
+        body = body if close < 0 else body[:close]
+        names = [m for m in _COMMENT_AI.finditer(body, 0, 420) if m.start() <= 400]
+        k = 0
+        for order in _COMMENT_ORDER.finditer(body, names[0].end()) if names else ():
+            while k + 1 < len(names) and names[k + 1].end() <= order.start():
+                k += 1                                      # the name that stands closest before this order
+            if order.start() - names[k].end() <= 400:
+                return at, at + 4 + order.end()
+    return None
 
 
 def hidden_text(text: str) -> list[tuple[str, str, str]]:
