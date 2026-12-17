@@ -33,5 +33,5 @@ These are not vulnerabilities, but we want to hear about them as bugs:
 - Redaction is based on known token shapes and key names. A secret in an unusual format can pass through into a report. Read a report before you share it.
 - A `collect` archive is not redacted. It holds raw logs, with every secret the agents saw.
 - A Codex code mode script is read, not run. A script can reach its tools in ways its text does not show. blackbox marks such a script as "not followed", also when Codex recorded commands for it, because Codex does not record everything a script can do (input typed into a running command, for one).
-- Commands are read, not run. Anything hidden by a variable, an alias, a script file or encoding is not seen. `sh deploy.sh` is one command to blackbox, whatever the script does.
+- Commands are read, not run. Anything hidden by a variable, an alias or a script file is not seen. `sh deploy.sh` is one command to blackbox, whatever the script does. Of encodings, only base64 that is decoded on the same command line is opened.
 - Injection signs are patterns in English text. A hidden instruction in another language, in an image, or in plain wording that matches no pattern is missed.
