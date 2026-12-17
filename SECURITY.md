@@ -12,12 +12,13 @@ Only the latest commit on `main` gets security fixes.
 
 ## Scope
 
-blackbox reads files written by agents that may have been steered by an attacker, so the logs themselves are untrusted input. blackbox promises four things. A break in any of them is a vulnerability:
+blackbox reads files written by agents that may have been steered by an attacker, so the logs themselves are untrusted input. blackbox promises five things. A break in any of them is a vulnerability:
 
 - blackbox runs a program, makes a network request, or acts on text found in a log.
 - blackbox changes, moves or deletes a log file.
 - blackbox writes anywhere other than the `--output` path you gave it.
 - A credential value in one of the token shapes blackbox knows appears in `scan`, `list` or `timeline` output, or a log line makes blackbox pass terminal control codes to your screen.
+- Text from a log is read as Markdown or HTML in the `--verbose` report, outside a code span.
 
 These are not vulnerabilities, but we want to hear about them as bugs:
 

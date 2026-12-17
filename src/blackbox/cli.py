@@ -82,7 +82,27 @@ def _parse_all(refs: list[SessionRef], project: str | None, cutoff: float = 0.0)
     return sorted(out, key=lambda s: s.start.timestamp() if s.start else 0, reverse=True)
 
 
+def _safe_streams() -> None:
+    """Make sure a report can always be written to the screen, a pipe or a file.
+
+    When output is piped or redirected, Python on Windows encodes it in the legacy code page and stops at the
+    first character that is not in it. Session logs hold any text an agent read. So a stream that is not UTF-8
+    is switched to UTF-8, unless PYTHONIOENCODING says the user chose otherwise, and a character that still
+    cannot be encoded is written as an escape instead of raising.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            name = (getattr(stream, "encoding", None) or "").lower().replace("-", "").replace("_", "")
+            if name != "utf8" and not os.environ.get("PYTHONIOENCODING"):
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+            else:
+                stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            pass    # not a text stream that can be changed, such as one a test put in its place
+
+
 def main(argv: list[str] | None = None) -> int:
+    _safe_streams()
     parser = argparse.ArgumentParser(
         prog="blackbox",
         description="Read the session logs of AI coding agents: what the agent ran, read and sent, and whether "
@@ -138,13 +158,14 @@ def main(argv: list[str] | None = None) -> int:
     results = [(s, analyse(s)) for s in sessions]
     results.sort(key=lambda r: max((f.severity.rank for f in r[1]), default=-1), reverse=True)
     if args.format == "json":
-        text = json.dumps(to_dict(results, clock, show), indent=2, ensure_ascii=False) + "\n"
+        # ASCII only: json.dumps writes every other character as an escape, so the file is valid whatever a log holds.
+        text = json.dumps(to_dict(results, clock, show), indent=2) + "\n"
     elif args.format == "md" or args.verbose:
         text = render_markdown(results, clock, show, scope)
     else:
         text = render_text(results, clock, show, scope)
     if args.output:
-        args.output.write_text(text, encoding="utf-8")
+        args.output.write_text(text, encoding="utf-8", errors="backslashreplace")
         print(f"Wrote {args.output} ({sum(len(fs) for _, fs in results)} findings)", file=sys.stderr)
     else:
         sys.stdout.write(text)

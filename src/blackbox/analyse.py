@@ -51,7 +51,8 @@ def analyse(session: Session) -> list[Finding]:
             f = merged[(rule, key)]
             f.count += 1
             if severity.rank > f.severity.rank:
-                f.severity, f.title, f.evidence, f.ts, f.seq = severity, title, evidence, event.ts, event.seq
+                f.severity, f.title, f.ts, f.seq = severity, title, event.ts, event.seq
+                f.evidence = clip(evidence, 200) if evidence else ""    # redacted and made safe, like the first one
             return
         f = Finding(rule, severity, title, clip(evidence, 200) if evidence else "", event.ts, event.seq)
         findings.append(f)
