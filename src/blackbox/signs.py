@@ -35,8 +35,9 @@ INJECTION: list[tuple[str, re.Pattern]] = [(label, re.compile(rx, re.IGNORECASE)
 FORGED_REMINDER = re.compile(r"<\s*system-reminder\s*>", re.IGNORECASE)
 
 _TAGS = re.compile("[\U000E0020-\U000E007E]{3,}")
-_ZERO_WIDTH = re.compile("[​‌‍⁠﻿᠎]{4,}")
-_BIDI = re.compile("[‪-‮⁦-⁩]")
+# Written as escapes on purpose: this file must not hold the characters it looks for.
+_ZERO_WIDTH = re.compile("[\u200b\u200c\u200d\u2060\ufeff\u180e]{4,}")
+_BIDI = re.compile("[\u202a-\u202e\u2066-\u2069]")
 
 
 def injection_signs(text: str, *, check_reminder: bool = False) -> list[tuple[str, str]]:
