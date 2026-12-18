@@ -46,6 +46,8 @@ def open_log(path: Path) -> BinaryIO:
     Anything can sit where a log should be. Opening a FIFO waits until someone writes to it, and a link to
     /dev/zero never ends. Either would stop a scan without an error.
     """
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise OSError("not a regular file")     # checked before it is opened: opening a device can itself act
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
     try:
         regular = stat.S_ISREG(os.fstat(fd).st_mode)

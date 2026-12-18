@@ -560,3 +560,14 @@ def test_a_project_list_with_a_lone_surrogate_does_not_stop_the_gemini_reader(ho
                                                      encoding="ascii")
     session = sources.read(sources.discover(home, {}, ["gemini"])[0])
     assert session.events and not session.problems
+
+
+def test_what_is_not_a_regular_file_is_never_opened(tmp_path, monkeypatch):
+    """Opening a device can act on it. Only a path that is a regular file is opened at all."""
+    from blackbox.sources import common
+    opened = []
+    real = os.open
+    monkeypatch.setattr(common.os, "open", lambda path, *a: opened.append(path) or real(path, *a))
+    with pytest.raises(OSError):
+        common.open_log(tmp_path)               # a folder, as anything that is not a file would be
+    assert opened == []
