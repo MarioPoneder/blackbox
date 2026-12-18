@@ -282,8 +282,9 @@ def _split(words: list[str]) -> list[tuple[list[str], bool]]:
     """(words of one simple command, whether its input is piped in)."""
     out: list[tuple[list[str], bool]] = [([], False)]
     for word in words:
-        if word and set(word) <= set(";&|") or word == "\n":
-            out.append(([], word in ("|", "|&")))
+        # The POSIX lexer runs punctuation together: `$(x); curl ...` gives ");". The ; still ends the command.
+        if word and set(word) <= set(";&|()") and set(word) & set(";&|") or word == "\n":
+            out.append(([], word.strip("()") in ("|", "|&")))
         else:
             out[-1][0].append(word)
     return [(seg, piped) for seg, piped in out if seg]
