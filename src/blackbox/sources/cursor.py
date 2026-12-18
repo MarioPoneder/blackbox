@@ -41,6 +41,11 @@ def discover(home: Path, environ: dict) -> list[SessionRef]:
                 # Listed as one session that could not be read, so that the chats in it are not simply absent.
                 refs.setdefault(db.name, SessionRef(AGENT, db.name, [db], _mtime(db),
                                                     {"db": True, "problem": f"could not read {db.name}: {type(exc).__name__}"}))
+            if _wal_left_out(db):
+                refs.setdefault(db.name + "-wal", SessionRef(AGENT, db.name + "-wal", [db], _mtime(db), {
+                    "db": True, "problem": f"{db.name}-wal was not read, because reading it would create a file beside "
+                                           "the database. The newest chats may be missing. They are read once the "
+                                           "editor has been opened and closed, or while it is running"}))
     return list(refs.values())
 
 
@@ -133,14 +138,32 @@ def _turn_time(text: str) -> datetime | None:
 
 
 def _connect(db: Path) -> sqlite3.Connection:
-    """Read-only. If Cursor holds the file, fall back to reading it as it stands on disk."""
+    """Read-only, and without leaving anything behind.
+
+    A database in WAL mode has a -wal file beside it, and a reader needs the -shm file that indexes it. When
+    that file is missing (the editor is not running, or the files were copied), SQLite creates it, even for a
+    read-only connection. So the normal read-only mode is used only when the -shm file is already there. In
+    every other case the database file is read as it stands on disk, which never writes. That can miss the
+    newest chats, the ones that are still only in the -wal file.
+    """
     uri = db.resolve().as_uri()
+    if db.with_name(db.name + "-shm").exists():
+        try:
+            conn = sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=1)
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+            return conn
+        except sqlite3.Error:
+            pass
+    return sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True, timeout=1)
+
+
+def _wal_left_out(db: Path) -> bool:
+    """True when the database has changes that are still only in its -wal file, and _connect() will not read them."""
+    wal = db.with_name(db.name + "-wal")
     try:
-        conn = sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=1)
-        conn.execute("SELECT 1 FROM cursorDiskKV LIMIT 1")
-        return conn
-    except sqlite3.Error:
-        return sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True, timeout=1)
+        return wal.stat().st_size > 0 and not db.with_name(db.name + "-shm").exists()
+    except OSError:
+        return False
 
 
 def _range(conn: sqlite3.Connection, prefix: str):
