@@ -5,14 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__, sources
 from .analyse import analyse
-from .collect import collect
+from .collect import collect, logged_home
 from .model import Session, SessionRef, Severity
 from .report import Clock, not_read, render_list, render_markdown, render_text, render_timeline, to_dict
 from .util import PathDisplay, is_under, parse_since
@@ -63,19 +62,21 @@ def _select(args) -> tuple[list[SessionRef], Path, str, float, list[str]]:
     return refs, home, scope, cutoff, problems
 
 
-def _project_root(value: str | None) -> str:
+def _project_roots(value: str | None) -> list[str]:
+    """The folder --project names, resolved on this machine and as it was typed.
+
+    As typed, because logs copied from another machine name its folders: C:\\Users\\dev\\code on Linux, or
+    /home/dev/code on Windows, where resolving would put a drive letter in front.
+    """
     if not value:
-        return ""
-    # Logs copied from a Windows machine name Windows folders. Elsewhere such a path cannot be resolved, so take it as given.
-    if os.name != "nt" and re.match(r"^(?:[A-Za-z]:[\\/]|\\\\)", value):
-        return value
-    return str(Path(value).expanduser().resolve())
+        return []
+    return list(dict.fromkeys([str(Path(value).expanduser().resolve()), value]))
 
 
 def _parse_all(refs: list[SessionRef], project: str | None, cutoff: float = 0.0) -> tuple[list[Session], list[Session]]:
     """(sessions that were read, sessions of which nothing could be read)."""
     out, unread = [], []
-    root = _project_root(project)
+    roots = _project_roots(project)
     for ref in refs:
         session = sources.read(ref)
         if not session.events:
@@ -85,7 +86,7 @@ def _parse_all(refs: list[SessionRef], project: str | None, cutoff: float = 0.0)
         # Every chat in a Cursor database shares the database's file time, so check the chat's own time.
         if cutoff and ref.extra.get("db") and session.end and session.end.timestamp() < cutoff:
             continue
-        if root and not is_under(session.cwd, root):
+        if roots and not any(is_under(session.cwd, root) for root in roots):
             continue
         out.append(session)
     return sorted(out, key=lambda s: s.start.timestamp() if s.start else 0, reverse=True), unread
@@ -143,18 +144,37 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     refs, home, scope, cutoff, problems = _select(args)
-    show, clock = PathDisplay(home), Clock(args.utc)
+    # Logs unpacked from an archive name the home folder of the machine they were copied from.
+    show, clock = PathDisplay(home, also=[logged_home(home)] if args.home else []), Clock(args.utc)
 
     if args.command == "collect":
         if args.output.exists():
             raise _stop(f"{args.output} already exists. Choose a new name so evidence is never overwritten.")
-        manifest = collect(refs, home, args.output)
+        try:
+            manifest = collect(refs, home, args.output)
+        except Exception as exc:
+            # Half an archive with no manifest is not evidence. It is this run's own file, so it is taken away.
+            try:
+                args.output.unlink()
+            except OSError:
+                pass
+            raise _stop(f"could not write {args.output}: {type(exc).__name__}. Nothing was kept.")
         print(f"Wrote {args.output}: {len(manifest['files'])} files, sha256 {manifest['archive_sha256']}")
+        links = sum(1 for entry in manifest["files"] if entry.get("link_to"))
+        if links:
+            print(f"{links} of them {'is a link' if links == 1 else 'are links'} to another file. manifest.json in the "
+                  "archive says where each points.")
+        changed = sum(1 for entry in manifest["files"] if entry.get("changed_while_copied"))
+        if changed:
+            print(f"{changed} changed while {'it was' if changed == 1 else 'they were'} copied, so a session was still "
+                  "running. Each sha256 is of the copy in the archive.")
         if manifest["skipped"]:
             print(f"{len(manifest['skipped'])} files were not copied. manifest.json in the archive says why.")
+        for problem in problems:
+            print(f"blackbox: {problem}", file=sys.stderr)
         print("The archive holds raw logs, with any secrets the agents saw. Store it as you would store those secrets.",
               file=sys.stderr)
-        return 0
+        return 2 if manifest["skipped"] or problems else 0
 
     sessions, unread = _parse_all(refs, args.project, cutoff)
     if args.command == "list":

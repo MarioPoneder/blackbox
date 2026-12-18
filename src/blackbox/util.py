@@ -342,19 +342,25 @@ def is_under(path: str, root: str) -> bool:
 class PathDisplay:
     """Shows paths under home as ~ so a report does not carry the user name."""
 
-    def __init__(self, home: Path | str):
+    def __init__(self, home: Path | str, also: tuple[str, ...] | list[str] = ()):
+        """`also` are other spellings of home: where the logs lay when they were copied from another machine."""
         self.home = str(home)
-        self._rx = _home_pattern(self.home)
+        self._patterns = [rx for rx in (_home_pattern(h) for h in (self.home, *also) if h) if rx]
 
     def __call__(self, p: Path | str) -> str:
         """One path. Under home it is shown the same way on every system: ~/code/shop."""
         s = visible(redact(str(p)))       # a folder can be named after a token as well as anything else
-        m = self._rx.match(s) if self._rx else None
-        return "~" + s[m.end():].replace("\\", "/") if m else s
+        for rx in self._patterns:
+            m = rx.match(s)
+            if m:
+                return "~" + s[m.end():].replace("\\", "/")
+        return s
 
     def text(self, s: str) -> str:
         """Free text, such as a command. Only the home folder is replaced. The rest is left as it was typed.
 
         The text is expected to have been through clip() or visible() already.
         """
-        return self._rx.sub("~", s) if self._rx else s
+        for rx in self._patterns:
+            s = rx.sub("~", s)
+        return s
