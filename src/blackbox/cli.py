@@ -151,13 +151,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.output.exists():
             raise _stop(f"{args.output} already exists. Choose a new name so evidence is never overwritten.")
         try:
-            manifest = collect(refs, home, args.output)
+            manifest = collect(refs, home, args.output)     # takes away its own half-written archive if it fails
+        except FileExistsError:
+            raise _stop(f"{args.output} already exists. Choose a new name so evidence is never overwritten.")
+        except KeyboardInterrupt:
+            print(f"blackbox: stopped. {args.output} was not kept.", file=sys.stderr)
+            raise SystemExit(130)
         except Exception as exc:
-            # Half an archive with no manifest is not evidence. It is this run's own file, so it is taken away.
-            try:
-                args.output.unlink()
-            except OSError:
-                pass
             raise _stop(f"could not write {args.output}: {type(exc).__name__}. Nothing was kept.")
         print(f"Wrote {args.output}: {len(manifest['files'])} files, sha256 {manifest['archive_sha256']}")
         links = sum(1 for entry in manifest["files"] if entry.get("link_to"))

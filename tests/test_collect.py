@@ -252,3 +252,79 @@ def test_a_database_log_keeps_its_companions(home, tmp_path, capsys):
         conn.close()
     names = {e["archive_path"].rsplit("/", 1)[-1] for e in manifest["files"]}
     assert code == 0 and {"state.vscdb", "state.vscdb-wal"} <= names
+
+
+# What review found: names Windows cannot unpack, links in folders, and a cleanup that took more than its own file
+
+@pytest.mark.skipif(not POSIX, reason="these names can only be made on a POSIX file system")
+@pytest.mark.parametrize("name,expected", [
+    ("x" + chr(92) + ".." + chr(92) + ".." + chr(92) + "up.jsonl", "home/p/x_.._.._up.jsonl"),
+    ("a:b.jsonl", "home/p/a_b.jsonl"),
+    ("q?*.jsonl", "home/p/q__.jsonl"),
+    ("CON.jsonl", "home/p/_CON.jsonl"),
+    ("trailing dot.", "home/p/trailing dot_"),
+])
+def test_a_name_a_linux_log_can_have_is_written_so_windows_can_unpack_it(name, expected):
+    assert _member(Path("/home/dev/p") / name, Path("/home/dev"), set()) == expected
+
+
+def test_two_names_that_differ_only_by_case_stay_two_files():
+    taken: set[str] = set()
+    home = Path("/home/dev") if POSIX else Path(r"C:\h")
+    first = _member(home / "p" / "aaaa.jsonl", home, taken)
+    second = _member(home / "p" / "AAAA.jsonl", home, taken)
+    assert first.casefold() != second.casefold()
+
+
+@pytest.mark.skipif(not POSIX, reason="needs links")
+def test_a_folder_that_is_a_link_is_said(home, tmp_path, capsys):
+    fx.claude_clean(home)
+    outside = tmp_path / "outside" / "chats"
+    outside.mkdir(parents=True)
+    fx.write(outside / "session-2026-12-06T08-00-aaaa1111.json", json.dumps({"sessionId": "aaaa1111", "messages": []}))
+    (home / ".gemini" / "tmp").mkdir(parents=True)
+    os.symlink(outside.parent, home / ".gemini" / "tmp" / "proj")
+    code, manifest, _ = collected(capsys, home, tmp_path / "e.zip")
+    [entry] = [e for e in manifest["files"] if "gemini" in e["original"]]
+    assert entry.get("link_to") and "outside" in entry["link_to"]
+
+
+@pytest.mark.skipif(not POSIX, reason="needs links")
+def test_a_dangling_link_at_the_output_is_refused_and_left_alone(home, tmp_path, capsys):
+    fx.claude_clean(home)
+    out = tmp_path / "e.zip"
+    os.symlink(tmp_path / "nowhere", out)
+    with pytest.raises(SystemExit) as stop:
+        main(["collect", "--since", "all", "--home", str(home), "-o", str(out)])
+    assert stop.value.code == 2 and os.path.islink(out) and not (tmp_path / "nowhere").exists()
+    assert "already exists" in capsys.readouterr().err
+
+
+def test_ctrl_c_leaves_no_half_archive(home, tmp_path, capsys, monkeypatch):
+    fx.claude_clean(home)
+    out = tmp_path / "e.zip"
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(collect_module, "_copy", interrupted)
+    with pytest.raises(SystemExit) as stop:
+        main(["collect", "--since", "all", "--home", str(home), "-o", str(out)])
+    assert stop.value.code == 130 and not out.exists()
+    monkeypatch.undo()
+    code, _, _ = collected(capsys, home, out)
+    assert code == 0, "the next run is not blocked"
+
+
+@pytest.mark.skipif(not POSIX, reason="Windows does not let a file that is open be replaced")
+def test_a_failed_run_takes_away_its_own_file_and_nothing_else(home, tmp_path, capsys, monkeypatch):
+    """If something else takes the path while the archive is written, it is not this run's to remove."""
+    fx.claude_clean(home)
+    out = tmp_path / "e.zip"
+
+    def replaced(*args, **kwargs):
+        os.replace(fx.write(tmp_path / "other.txt", "not ours"), out)
+        raise OSError("disk full")
+    monkeypatch.setattr(collect_module, "_fill", replaced)
+    with pytest.raises(SystemExit):
+        main(["collect", "--since", "all", "--home", str(home), "-o", str(out)])
+    assert out.read_text(encoding="utf-8") == "not ours"
