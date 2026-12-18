@@ -400,3 +400,15 @@ def test_a_script_of_deeply_nested_templates_is_read_in_little_time():
     started = time.perf_counter()
     read_script("tools.exec_command({cmd:" + '"a"+' * 400_000 + '"b"})')
     assert time.perf_counter() - started < 10
+
+
+def test_two_copies_of_one_rollout_are_one_session_with_one_prompt(home):
+    """A rollout in sessions and its copy in archived_sessions. Every record of the copy is a copy, a prompt too."""
+    import shutil
+    path = (fx.Codex(fx.CODEX_MAIN).meta().context().typed("Fix the build")
+            .call("exec_command", {"cmd": "git status"}, "clean").save(home))
+    copy = home / ".codex" / "archived_sessions" / path.name
+    copy.parent.mkdir(parents=True)
+    shutil.copyfile(path, copy)
+    _, session, _ = load(home)
+    assert texts(session, PROMPT) == ["Fix the build"] and texts(session, COMMAND) == ["git status"]

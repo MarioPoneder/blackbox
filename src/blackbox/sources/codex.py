@@ -352,18 +352,19 @@ class _Thread:
 
     def completed(self, item: dict, ts) -> None:
         itype, iid = item.get("type"), item.get("id")
-        if itype == "UserMessage":
-            self.user_message(item, ts)
-            return
-        if itype not in ("CommandExecution", "FileChange", "McpToolCall", "WebSearch", "Extension", "ImageView"):
+        if itype not in ("UserMessage", "CommandExecution", "FileChange", "McpToolCall", "WebSearch", "Extension",
+                         "ImageView"):
             return
         if itype == "Extension" and not str(item.get("kind", "")).startswith("web."):
             return
         if isinstance(iid, str) and iid:
             key = ("item", iid, _digest(item))
             if key in self.seen:
-                return
+                return                              # the same record in another file of the thread: a copy
             self.own.add(key)
+        if itype == "UserMessage":
+            self.user_message(item, ts)
+            return
         state = next(reversed(self.scripts.values()), None)     # the script that is running, if one is
         if state:
             state["items"] += 1
