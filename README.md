@@ -149,7 +149,7 @@ A finding is a lead, not a verdict. BB001 says a page contained text shaped like
 | Cursor agent | `~/.cursor/projects/<project>/agent-transcripts/` | Prompts, replies, tool calls and sub-agents. Recent transcripts time each prompt and not each action, so an action shows the time of its prompt. Older ones carry no times at all: blackbox then shows the file's time and marks it `(file time)`. Tool results are often absent, which limits BB001 to BB003 |
 | Cursor editor | `state.vscdb` (`cursorDiskKV` table) | Experimental. Prompts and tool calls from the editor's chat database, opened read-only. Cursor does not document this format |
 
-Log formats follow each tool's behaviour as of December 2026. They are not stable interfaces and they change often. A line blackbox cannot read is skipped and counted, and every report says so. A log it cannot read at all is listed under "Could not be read". Only regular files are read, a line may be at most 64 MB long, and one bad log never stops the others from being read. If blackbox misreads your sessions, please open an issue.
+Log formats follow each tool's behaviour as of December 2026. They are not stable interfaces and they change often. A line blackbox cannot read is skipped and counted, and every report says so. A log it cannot read at all is listed under "Could not be read". Only regular files are read, a line may be at most 64 MB long, and one bad log never stops the others from being read. A tool result is checked to its first 400,000 characters; a longer one is cut there, and the report says how many were. If blackbox misreads your sessions, please open an issue.
 
 ## Exit status
 
@@ -157,7 +157,7 @@ Log formats follow each tool's behaviour as of December 2026. They are not stabl
 | --- | --- |
 | 0 | Every log that was found was read. Findings do not change the status unless you pass `--fail-on` |
 | 1 | `--fail-on` was given, and a finding is at or above that severity |
-| 2 | Something could not be read or done: a log, an agent's folder, a session you named. With `--fail-on`, one unreadable line is enough |
+| 2 | Something could not be read or done: a log, an agent's folder, a session you named. With `--fail-on`, one unreadable line, or one tool result that was cut, is enough |
 
 When 1 and 2 both apply, the status is 2. A scan with a gap cannot vouch for what is in the gap, so it must never pass for a clean one.
 

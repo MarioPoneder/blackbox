@@ -11,7 +11,7 @@ from pathlib import Path
 from ..model import PROMPT, REPLY, WRITE, Event, Session, SessionRef
 from ..util import parse_ts
 from .claude_code import _mtime
-from .common import as_args, as_text, iter_jsonl, make_event, tolerant
+from .common import as_args, as_text, iter_jsonl, kept, make_event, tolerant
 
 AGENT = "Cursor"
 _DB_PLACES = (
@@ -65,8 +65,11 @@ def parse(ref: SessionRef) -> Session:
                 message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
                 content = message.get("content")
                 blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+                if content is not None and not isinstance(blocks, list):
+                    session.skipped_lines += 1                  # neither text nor a list of blocks
                 for block in blocks if isinstance(blocks, list) else []:
                     if not isinstance(block, dict):
+                        session.skipped_lines += 1
                         continue
                     btype = block.get("type")
                     if btype == "text" and str(block.get("text", "")).strip():
@@ -88,7 +91,7 @@ def parse(ref: SessionRef) -> Session:
                     elif btype == "tool_result":
                         event = pending.get(str(block.get("tool_use_id")))
                         if event is not None and event.kind != WRITE:
-                            event.output = as_text(block.get("content"))
+                            event.output = kept(session, as_text(block.get("content")))
     # What has no time of its own gets the first time the log gives, or failing that the file's.
     known = next((e.ts for e in events if e.ts), None) or parse_ts(max(map(_mtime, ref.paths), default=0) or None)
     for event in events:
@@ -170,8 +173,8 @@ def _parse_db(ref: SessionRef) -> Session:
         return session
     try:
         row = conn.execute("SELECT value FROM cursorDiskKV WHERE key = ?", (f"composerData:{ref.id}",)).fetchone()
-        composer = _load(row[0]) if row else {}
-        bubbles = {key.rsplit(":", 1)[1]: _load(value) for key, value in _range(conn, f"bubbleId:{ref.id}:")}
+        composer = _load(row[0], session) if row else {}
+        bubbles = {key.rsplit(":", 1)[1]: _load(value, session) for key, value in _range(conn, f"bubbleId:{ref.id}:")}
     except sqlite3.Error as exc:
         session.problems.append(f"could not read {ref.paths[0].name}: {type(exc).__name__}")
         return session
@@ -191,15 +194,18 @@ def _parse_db(ref: SessionRef) -> Session:
                 event.error = tool.get("status") == "error"
                 if event.kind != WRITE and tool.get("result"):
                     result = tool["result"]
-                    event.output = as_text(_load(result) or result)
+                    event.output = kept(session, as_text(_load(result) or result))
             elif text:
                 session.add(Event(PROMPT if bubble.get("type") == 1 else REPLY, ts=ts, text=text))
     return session
 
 
-def _load(value: object) -> dict:
+def _load(value: object, session: Session | None = None) -> dict:
+    """A row's value as an object. With a session, a row that is not one is counted as a record not read."""
     try:
         data = json.loads(value) if isinstance(value, (str, bytes)) else None
     except (ValueError, RecursionError):
         data = None
+    if session is not None and not isinstance(data, dict):
+        session.skipped_lines += 1
     return data if isinstance(data, dict) else {}

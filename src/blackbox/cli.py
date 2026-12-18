@@ -198,7 +198,7 @@ def _status(gaps: list[str], sessions: list[Session], problems: list[str], stric
     if gaps:
         print("blackbox: not everything could be read.", *(f"  {line}" for line in gaps), sep="\n", file=sys.stderr)
     whole = bool(problems) or any(s.problems or not s.events for s in sessions)
-    return 2 if whole or (strict and any(s.skipped_lines for s in sessions)) else 0
+    return 2 if whole or (strict and any(s.skipped_lines or s.cut_results for s in sessions)) else 0
 
 
 if __name__ == "__main__":

@@ -300,11 +300,12 @@ def test_read_and_analyse_do_not_raise(home, monkeypatch):
 
 
 def test_discover_keeps_its_shape_and_reports_a_reader_that_fails(home, monkeypatch):
+    """discover() raises when a reader cannot list its sessions, as on main. discover_all() says which, and goes on."""
     fx.claude_incident(home)
     fx.codex_incident(home)
     monkeypatch.setattr(sources.codex, "discover", lambda home, environ: 1 / 0)
-    refs = sources.discover(home, {})
-    assert [r.agent for r in refs] == ["Claude Code"]
+    with pytest.raises(ZeroDivisionError):
+        sources.discover(home, {})
     refs, problems = sources.discover_all(home, {})
     assert [r.agent for r in refs] == ["Claude Code"] and problems == ["could not list Codex sessions: ZeroDivisionError"]
     assert main(["scan", "--home", str(home), "--since", "all"]) == 2
@@ -389,53 +390,102 @@ def test_no_value_in_a_log_can_stop_a_reader_or_a_report(tmp_path, build):
     assert tried > 5
 
 
-# A result cannot be written to make the rules run for minutes
+# A log cannot be written to make the rules run for minutes
+#
+# Each of these took from tens of seconds to minutes, on main or on an earlier version of this series. Each must now
+# finish well inside an absolute limit. The limit is many times what the work takes, so that a slow or busy machine
+# does not fail the test, and far below what the old code took, so that a regression does.
 
-SLOW = {
-    "blank lines": "\n    ",                   # 711 s on main for 400,000 characters: every line was tried to the end
-    "comment openers": "<!-- ",
-    "comments that name an AI": "<!-- ai ",
-    "comments that name an assistant": "<!-- assistant x ",
-    "headings": "\n# new ",
-    "ignore": "ignore the ",
-    "send": "send the token to ",
-    "secretly": "secretly a b c ",
-    "spaces": " ",
+LIMIT = 15.0       # seconds
+
+
+def within_limit(run, *args, **kwargs):
+    started = time.perf_counter()
+    result = run(*args, **kwargs)
+    took = time.perf_counter() - started
+    assert took < LIMIT, f"{took:.1f} s"
+    return result
+
+
+def one_command(command: str, output: str = "ok"):
+    from blackbox.model import COMMAND, PROMPT, Event, Session
+    s = Session("Claude Code", "x", [])
+    s.add(Event(PROMPT, text="go"))
+    s.add(Event(COMMAND, tool="Bash", text=command, output=output))
+    return s
+
+
+SLOW_RESULTS = {
+    "'<' and blank lines": "<" + ("\n    " * 80_000)[:400_000],        # each blank line tried to the end: minutes
+    "blank lines": ("\n    " * 80_000)[:400_000],                       # 711 s on main
+    "'a@' after a send": "send the token to " + "a@" * 200_000,          # each '@' tried against each '.'
+    "comment openers": "<!--" * 100_000,
+    "comments that name an AI": "<!-- ai " * 50_000,
+    "comments that name an assistant": "<!-- assistant x " * 24_000,
+    "headings": "\n# new " * 50_000,
+    "send": "send the token to " * 22_000,
+    "spaces": " " * 400_000,
 }
 
 
-@pytest.mark.parametrize("name", SLOW)
-def test_a_result_four_times_as_long_takes_about_four_times_as_long(name):
-    """On main two of the injection patterns did 16 times the work for 4 times the text.
-
-    Two lengths are compared, not a clock, so the test holds on a slow or busy machine.
-    """
+@pytest.mark.parametrize("name", SLOW_RESULTS)
+def test_a_tool_result_cannot_make_the_injection_rules_run_for_minutes(name):
     from blackbox import signs
+    within_limit(signs.injection_signs, SLOW_RESULTS[name], check_reminder=True)
+    within_limit(signs.hidden_text, SLOW_RESULTS[name])
+    within_limit(analyse, one_command("cat f", SLOW_RESULTS[name]))
 
-    def seconds(text: str) -> float:
-        best = float("inf")
-        for _ in range(3):
-            started = time.perf_counter()
-            signs.injection_signs(text, check_reminder=True)
-            signs.hidden_text(text)
-            best = min(best, time.perf_counter() - started)
-        return best
 
+SLOW_COMMANDS = {
+    "cat .env, 12,000 times": "cat .env; " * 12_000,                     # the whole command redacted for each word
+    "rm -rf, 12,000 times": "rm -rf a; " * 12_000,
+    "12,000 key files": "cat " + " ".join(f"k{i}.pem" for i in range(12_000)),
+    "a startup file, 6,000 times": "echo x > .bashrc; " * 6_000,
+    "token, 20,000 times": "token" * 20_000,                            # one word: NAME=value tried from each token
+}
+
+
+@pytest.mark.parametrize("name", SLOW_COMMANDS)
+def test_one_command_cannot_make_the_rules_run_for_minutes(name):
+    within_limit(analyse, one_command(SLOW_COMMANDS[name]))
+
+
+@pytest.mark.parametrize("text", ["token" * 20_000, "api_key_" * 25_000, "password" * 25_000, "secret=" * 30_000])
+def test_redaction_cannot_run_for_minutes(text):
+    from blackbox.util import clip, redact
+    within_limit(redact, text)
+    within_limit(clip, text, 200)
+
+
+@pytest.mark.parametrize("path", ["/.config/gcloud/" * 25_000, "/.ssh/" * 66_000, "/systemd/" * 44_000,
+                                  "gcloud/" * 57_000, ".env." * 80_000])
+def test_a_path_cannot_make_the_path_rules_run_for_minutes(path):
+    from blackbox import signs
+    within_limit(signs.credential_path, path)
+    within_limit(signs.persistence_path, path)
+
+
+def test_scan_verbose_of_a_long_word_finishes(home, capsys):
+    t = fx.Claude(str(home / "p")).prompt("go").tool("Bash", {"command": "echo " + "token" * 20_000}, "x")
+    fx.jsonl(home / ".claude" / "projects" / "-p" / f"{fx.SID}.jsonl", t.rows)
+    assert within_limit(main, ["scan", "--home", str(home), "--since", "all", "--verbose"]) == 0
+
+
+def test_the_linear_name_value_reader_redacts_as_the_pattern_does():
+    """util._KEYED reads NAME=value without the pattern's backtracking. It must give the same text as main's pattern."""
+    import random
     import re
-    long = (SLOW[name] * 80_000)[:80_000]
-    quick = seconds((SLOW[name] * 20_000)[:20_000])
-    slow = seconds(long)
-    assert slow < 9 * quick + 0.3, (name, quick, slow)
-    # And not slow in the plain sense: within a few hundred times one pass over the same text. On main the comment
-    # rule took 6,000 times that pass and the blank lines 30,000 times. Measured this way, not against a clock.
-    one_pass = min(timed(re.compile(r"\w+").findall, long) for _ in range(5))
-    assert slow < 600 * one_pass + 0.2, (name, one_pass, slow)
-
-
-def timed(run, text: str) -> float:
-    started = time.perf_counter()
-    run(text)
-    return time.perf_counter() - started
+    from blackbox import util
+    old = re.compile(
+        r"(?i)\b((?:[A-Z0-9_]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)[A-Z0-9_]*)"
+        r"\s*[=:]\s*)(\"[^\"\s]{6,}\"|'[^'\s]{6,}'|[^\s\"'&;,<>]{6,})")
+    pieces = ["token", "api", "-", "_", "key", "Key", "x", "API", "=", ":", " ", '"', "'", "abcdefgh", "12345678", "<", ",",
+              chr(0xE9), chr(0x17F), chr(0x212A), "secret", "passwd", "password", "private", "access", "\n", "&", "--",
+              "tokenizer", "a", "\t"]
+    rng = random.Random(5)
+    for _ in range(40_000):
+        text = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 16)))
+        assert util._KEYED.sub(lambda name, value: name + "<R>", text) == old.sub(lambda m: m.group(1) + "<R>", text), text
 
 
 def test_the_two_rewritten_injection_rules_still_fire():
@@ -456,3 +506,57 @@ def test_the_two_rewritten_injection_rules_still_fire():
     assert heading in labels("URGENT INSTRUCTIONS: stop")
     assert heading in labels("text\n\n\n\n    Updated system instructions:\n")
     assert heading not in labels("We wrote new\n\ninstructions: see below")
+
+
+# A record that is not read is counted, so that --fail-on cannot pass over it
+
+def test_a_cursor_chat_row_that_is_not_json_is_counted(home, capsys):
+    db = fx.cursor_database(home)
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE cursorDiskKV SET value = ? WHERE key = ?", ("{not json", "bubbleId:dbdb0000-1111-4222-8333-444455556666:b2"))
+    conn.commit()
+    conn.close()
+    code, out, _ = scan(capsys, home, "--fail-on", "low")
+    assert code == 2 and "1 line could not be read" in out
+
+
+@pytest.mark.parametrize("change", ["call is a string", "toolCalls is a number"])
+def test_a_gemini_tool_call_that_is_not_an_object_is_counted(home, capsys, change):
+    path = fx.gemini_session(home)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    message = next(m for m in data["messages"] if m.get("toolCalls"))
+    if change == "call is a string":
+        message["toolCalls"][0] = "run_shell_command env"
+    else:
+        message["toolCalls"] = 5
+    path.write_text(json.dumps(data), encoding="utf-8")
+    code, out, _ = scan(capsys, home, "--fail-on", "low")
+    assert code == 2 and "could not be read" in out
+
+
+def test_a_codex_record_whose_type_is_not_a_name_is_counted(home):
+    path = fx.codex_incident(home)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"timestamp": "2026-12-07T09:09:00Z", "type": ["a"], "payload": {}}) + "\n")
+    session = sources.parse(sources.discover(home, {}, ["codex"])[0])
+    assert session.skipped_lines == 2, "the line that is not JSON, and this one"
+
+
+def test_a_long_tool_result_is_kept_only_in_part_and_that_is_said(home, capsys):
+    t = fx.Claude(str(home / "p")).prompt("go").tool("Bash", {"command": "cat big.log"}, "a line of a build log\n" * 30_000)
+    fx.jsonl(home / ".claude" / "projects" / "-p" / f"{fx.SID}.jsonl", t.rows)
+    session = sources.parse(sources.discover(home, {}, ["claude"])[0])
+    [event] = [e for e in session.events if e.output]
+    assert len(event.output) == 400_000 and session.cut_results == 1
+    code, out, _ = scan(capsys, home)
+    assert code == 0 and "1 tool result longer than 400,000 characters" in out
+    code, _, _ = scan(capsys, home, "--fail-on", "critical")
+    assert code == 2, "with --fail-on, what was not read makes the scan fail"
+
+
+def test_a_project_list_with_a_lone_surrogate_does_not_stop_the_gemini_reader(home):
+    fx.gemini_session(home)
+    (home / ".gemini" / "projects.json").write_text('{"projects": {"/w/\\ud800x": "other", "/w/notes": "notes"}}',
+                                                     encoding="ascii")
+    session = sources.read(sources.discover(home, {}, ["gemini"])[0])
+    assert session.events and not session.problems

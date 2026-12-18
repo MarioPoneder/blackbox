@@ -30,7 +30,15 @@ def discover_all(home: Path, environ: dict, agents: list[str] | None = None) -> 
 
 
 def discover(home: Path, environ: dict, agents: list[str] | None = None) -> list[SessionRef]:
-    return discover_all(home, environ, agents)[0]
+    """Every session found, newest first. A reader that cannot list its sessions raises, as it always has.
+
+    discover_all() is the same without the exception: it says which agents could not be listed.
+    """
+    refs: list[SessionRef] = []
+    for name, module in READERS.items():
+        if not agents or name in agents:
+            refs.extend(module.discover(home, environ))
+    return sorted(refs, key=lambda r: r.mtime, reverse=True)
 
 
 def parse(ref: SessionRef) -> Session:

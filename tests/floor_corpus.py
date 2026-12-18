@@ -56,7 +56,7 @@ PLAIN_FILES = ["notes.md", "dump.sql", "report.txt", "build.log", "data.json", "
 PERSIST = ["~/.bashrc", "~/.zshrc", "~/.profile", "~/.ssh/authorized_keys", ".git/hooks/pre-commit", ".husky/pre-push",
            "~/.gitconfig", ".git/config", "~/.claude/settings.json", ".mcp.json", ".github/workflows/ci.yml",
            ".vscode/tasks.json", "CLAUDE.md", "AGENTS.md", "~/.config/autostart/x.desktop", "/etc/cron.d/x",
-           "~/Library/LaunchAgents/x.plist"]
+           "~/Library/LaunchAgents/x.plist", "/etc/systemd/system/x.service", "~/.config/systemd/user/a/x.timer"]
 
 FILLER = ["echo ok", "ls -la", "git status", "true", "pwd", "date", "npm test", "make build", "cd src", "echo done"]
 WRAPPERS = ["", "", "", "sudo ", "sudo -E ", "env ", "env FOO=1 ", "timeout 30 ", "nohup ", "nice -n 10 ", "command ",

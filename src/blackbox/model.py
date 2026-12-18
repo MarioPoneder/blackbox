@@ -74,6 +74,7 @@ class Session:
     events: list[Event] = field(default_factory=list)
     skipped_lines: int = 0         # lines that could not be read
     unread_scripts: int = 0        # scripts that ran tools in a way blackbox could not follow (Codex code mode)
+    cut_results: int = 0           # tool results longer than a reader keeps, read only to that length
     problems: list[str] = field(default_factory=list)   # what could not be read at all, one line each
     clock: str = "log"             # where times come from. "log": each event; "turn": the prompt that began its
                                    # turn; "file": the log has none, so the file's time stands in

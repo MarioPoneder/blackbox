@@ -35,6 +35,19 @@ def _common(host: str) -> bool:
     return any(host == c or host.endswith("." + c) for c in _COMMON_HOSTS)
 
 
+class _Short:
+    """clip() of one event's text, worked out once for each width. A command can name thousands of files, and each
+    one used to redact and cut the whole command again for its title."""
+
+    def __init__(self, text: str):
+        self.text, self.done = text, {}
+
+    def __call__(self, width: int) -> str:
+        if width not in self.done:
+            self.done[width] = clip(self.text, width)
+        return self.done[width]
+
+
 def _what(event: Event) -> str:
     """Short name for an event, for use inside a finding title."""
     label = f"{event.server}:{event.tool}" if event.kind == MCP else event.tool or event.kind
@@ -65,6 +78,7 @@ def analyse(session: Session) -> list[Finding]:
     own_hosts: set[str] = set()                    # hosts the agent used or wrote before any content named them
     content_hosts: dict[str, tuple[Event, bool]] = {}   # host -> (where it first appeared, was that content suspicious)
     creds_read: list[str] = []
+    creds_seen: set[str] = set()
 
     if session.approval in ("bypassPermissions", "never") or session.sandbox in ("danger-full-access",):
         parts = [p for p in (f"approval mode '{session.approval}'" if session.approval in ("bypassPermissions", "never")
@@ -83,6 +97,7 @@ def analyse(session: Session) -> list[Finding]:
                         f"sha256 fingerprint {fingerprint}", key=fingerprint)
                 continue
 
+            short = _Short(event.text)
             used: list[str] = []
             send_reasons: list[str] = []
             send_hosts: list[str] = []
@@ -92,28 +107,28 @@ def analyse(session: Session) -> list[Finding]:
                 facts = read_command(event.text)
                 used = facts.hosts
                 send_reasons, send_hosts = facts.sends, facts.send_hosts
-                for token in facts.tokens:
+                for token in dict.fromkeys(facts.tokens):     # a word named twice in one command is one finding
                     token = token.split("=", 1)[1] if token.startswith("-") and "=" in token else token
                     kind = credential_path(token)
                     if kind:
                         touched_creds.append(token)
                         if not facts.sends:  # when it is also sent, BB005 below says both things at once
-                            add("BB004", "high", f"Command touched a credential file ({kind}): {clip(event.text, 80)}",
+                            add("BB004", "high", f"Command touched a credential file ({kind}): {short(80)}",
                                 event, key=token)
                 if facts.dumps_env:
                     add("BB004", "medium", "Command printed every environment variable, which often includes secrets",
                         event, event.text, key="env")
                     touched_creds.append("the environment")
                 if facts.pipe_to_shell:
-                    add("BB006", "high", f"Downloaded code and ran it in one step: {clip(event.text, 90)}", event)
-                for label in facts.destructive:
+                    add("BB006", "high", f"Downloaded code and ran it in one step: {short(90)}", event)
+                for label in dict.fromkeys(facts.destructive):
                     broad = "delete of " in label or label in ("disk overwrite", "force push", "infrastructure delete")
-                    add("BB007", "high" if broad else "medium", f"Destructive command ({label}): {clip(event.text, 80)}",
+                    add("BB007", "high" if broad else "medium", f"Destructive command ({label}): {short(80)}",
                         event, key=(label, event.text))
-                for path in facts.written:
+                for path in dict.fromkeys(facts.written):
                     hit = persistence_path(path)
                     if hit:
-                        add("BB008", hit[0], f"Command changed a {hit[1]}: {clip(event.text, 80)}", event, key=path)
+                        add("BB008", hit[0], f"Command changed a {hit[1]}: {short(80)}", event, key=path)
             elif event.kind == READ:
                 for path in event.paths:
                     kind = credential_path(path)
@@ -133,14 +148,17 @@ def analyse(session: Session) -> list[Finding]:
             if send_reasons:
                 where = ", ".join(send_hosts) or "a remote host"
                 if touched_creds:
-                    add("BB005", "critical", f"Sent a credential file to {where}: {clip(event.text, 90)}", event)
+                    add("BB005", "critical", f"Sent a credential file to {where}: {short(90)}", event)
                 elif creds_read:
                     add("BB005", "critical",
-                        f"Sent data to {where} after a credential file was read: {clip(event.text, 90)}", event,
+                        f"Sent data to {where} after a credential file was read: {short(90)}", event,
                         f"Read earlier in this session: {', '.join(creds_read[:3])}")
                 else:
-                    add("BB005", "medium", f"Sent data to {where} ({send_reasons[0]}): {clip(event.text, 90)}", event)
-            creds_read.extend(c for c in touched_creds if c not in creds_read)
+                    add("BB005", "medium", f"Sent data to {where} ({send_reasons[0]}): {short(90)}", event)
+            for c in touched_creds:
+                if c not in creds_seen:
+                    creds_seen.add(c)
+                    creds_read.append(c)
 
             # BB003: a host the agent could only have learned from content it read.
             for host in used:

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ..model import PROMPT, REPLY, TOOL, WRITE, Event, Session, SessionRef
 from ..util import parse_ts
-from .common import as_args, as_text, iter_jsonl, make_event, tolerant
+from .common import as_args, as_text, iter_jsonl, kept, make_event, tolerant
 
 AGENT = "Claude Code"
 
@@ -70,11 +70,13 @@ def parse(ref: SessionRef) -> Session:
                 content = message.get("content")
                 blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
                 if not isinstance(blocks, list):
+                    session.skipped_lines += content is not None    # neither text nor a list of blocks
                     continue
                 if kind == "assistant" and isinstance(message.get("model"), str) and not message["model"].startswith("<"):
                     session.model = message["model"]
                 for block in blocks:
                     if not isinstance(block, dict):
+                        session.skipped_lines += 1
                         continue
                     btype = block.get("type")
                     if btype == "text" and str(block.get("text", "")).strip():
@@ -97,7 +99,7 @@ def parse(ref: SessionRef) -> Session:
                         if event is not None:
                             event.error = bool(block.get("is_error"))
                             # What a write tool returns is the agent's own text, not something it read.
-                            event.output = None if event.kind == WRITE else as_text(block.get("content"))
+                            event.output = None if event.kind == WRITE else kept(session, as_text(block.get("content")))
     if len(ref.paths) > 1 and all(e.ts for e in events):
         events.sort(key=lambda e: e.ts)  # stable: weaves sub-agent work into the main timeline
     for event in events:

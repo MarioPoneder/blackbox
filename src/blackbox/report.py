@@ -11,6 +11,7 @@ from .analyse import RULES
 from .model import COMMAND, FETCH, MCP, PROMPT, READ, REPLY, SEARCH, SUBAGENT, TOOL, WRITE, Finding, Session
 from .shell import analyse as read_command
 from .shell import hosts_in, is_local
+from .sources.common import MAX_RESULT
 from .util import PathDisplay, clip, duration, redact, visible
 
 
@@ -95,6 +96,8 @@ def _stat_line(session: Session, quote=str) -> str:
         parts.append(_plural(session.unread_scripts, "script") + " not followed")
     if session.skipped_lines:
         parts.append(_plural(session.skipped_lines, "line") + " not read")
+    if session.cut_results:
+        parts.append(_plural(session.cut_results, "result") + " cut")
     return " · ".join(parts)
 
 
@@ -110,6 +113,9 @@ def not_read(sessions: list[Session], unread: list[Session], problems: list[str]
         out += [f"{name}: {show.text(clip(p, 160))}" for p in s.problems]
         if s.skipped_lines:
             out.append(f"{name}: {_plural(s.skipped_lines, 'line')} could not be read")
+        if s.cut_results:
+            out.append(f"{name}: {_plural(s.cut_results, 'tool result')} longer than {MAX_RESULT:,} characters, "
+                       "read only that far")
     return out
 
 
@@ -195,6 +201,8 @@ def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, 
                    + (f" and {len(session.paths) - 3} more" if len(session.paths) > 3 else ""))
         if session.skipped_lines:
             out.append(f"- Lines skipped because they could not be read: {session.skipped_lines}")
+        if session.cut_results:
+            out.append(f"- Tool results read only to their first {MAX_RESULT:,} characters: {session.cut_results}")
         out += [f"- Not read: {code(show.text(clip(p, 160)))}" for p in session.problems]
         if session.unread_scripts:
             out.append(f"- Scripts not followed: {session.unread_scripts}. Each ran tools in a way blackbox cannot read "
@@ -245,6 +253,7 @@ def to_dict(results: list[tuple[Session, list[Finding]]], clock: Clock, show: Pa
             "agent_version": redact(s.version), "approval": redact(s.approval), "sandbox": redact(s.sandbox), "clock": s.clock,
             "start": clock.iso(s.start), "end": clock.iso(s.end),
             "logs": [show(p) for p in s.paths], "skipped_lines": s.skipped_lines, "unread_scripts": s.unread_scripts,
+            "cut_results": s.cut_results,
             "problems": [show.text(redact(p)) for p in s.problems],
             "stats": stats(s),
             "findings": [{"rule": f.rule, "severity": f.severity.value, "time": clock.iso(f.ts),

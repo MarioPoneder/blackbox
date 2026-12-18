@@ -10,7 +10,7 @@ from pathlib import Path
 from ..model import PROMPT, REPLY, WRITE, Event, Session, SessionRef
 from ..util import parse_ts
 from .claude_code import _mtime
-from .common import MAX_WHOLE, as_text, iter_jsonl, make_event, open_log, read_problem, tolerant
+from .common import MAX_WHOLE, as_text, iter_jsonl, kept, make_event, open_log, read_problem, tolerant
 
 AGENT = "Gemini CLI"
 # session-2026-12-06T08-00-92f625c6.json: the time the session began, then the start of its ID.
@@ -80,14 +80,17 @@ def parse(ref: SessionRef) -> Session:
                 if text:
                     session.add(Event(REPLY, ts=ts, text=text))
                 calls = msg.get("toolCalls")
+                if calls is not None and not isinstance(calls, list):
+                    session.skipped_lines += 1                  # a list of calls, or nothing; anything else is not read
                 for call in calls if isinstance(calls, list) else []:
                     if not isinstance(call, dict):
+                        session.skipped_lines += 1
                         continue
                     args = call.get("args") if isinstance(call.get("args"), dict) else {}
                     event = make_event(str(call.get("name", "")), args, ts=parse_ts(call.get("timestamp")) or ts)
                     event.error = call.get("status") == "error"
                     if event.kind != WRITE and call.get("result") is not None:
-                        event.output = as_text(call.get("result"))
+                        event.output = kept(session, as_text(call.get("result")))
                     session.add(event)
     return session
 
@@ -104,6 +107,10 @@ def _project_path(ref: SessionRef, project_hash: str) -> str:
         projects = {}
     if isinstance(projects, dict):
         for path, name in projects.items():
-            if name == folder or hashlib.sha256(str(path).encode()).hexdigest() in (folder, project_hash):
+            try:
+                digest = hashlib.sha256(str(path).encode()).hexdigest()
+            except UnicodeEncodeError:              # a lone surrogate: no folder is named that, so it is passed over
+                continue
+            if name == folder or digest in (folder, project_hash):
                 return str(path)
     return ""

@@ -24,14 +24,14 @@ from ..model import COMMAND, FETCH, MCP, PROMPT, READ, REPLY, SUBAGENT, TOOL, WR
 from ..util import parse_ts
 from .claude_code import _mtime
 from .codemode import UNKNOWN, known, read_script
-from .common import _compact, as_args, as_text, command_text, iter_jsonl, make_event, open_log, patch_paths, tolerant
+from .common import (MAX_RESULT, _compact, as_args, as_text, command_text, iter_jsonl, kept, make_event, open_log,
+                     patch_paths, tolerant)
 
 AGENT = "Codex"
 _ID = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 _ITEM_TYPES = {"message", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output",
                "local_shell_call", "web_search_call", "reasoning"}
 _FIRST_LINE = 8_000_000   # bytes of a first line that are read to find a thread's parent
-_KEEP = 400_000           # characters of one result that are kept. The rules read no further than this.
 _CELL = re.compile(r"Script running with cell ID (\S+)")
 _SCRIPT_HEAD = re.compile(r"Script (?:completed|failed)\n(?:Wall time [^\n]*\n)?(?:Output:\n?)?")   # Codex's own lines
 _PARENT = re.compile(r'"(?:parent_thread_id|forked_from_id)"\s*:\s*"([0-9a-f-]{36})"')
@@ -132,8 +132,8 @@ class _Thread:
 
     def add(self, event: Event) -> Event:
         event.sub = self.sub
-        if isinstance(event.output, str) and len(event.output) > _KEEP:
-            event.output = event.output[:_KEEP]
+        if isinstance(event.output, str):
+            event.output = kept(self.session, event.output)
         self.events.append(event)
         return event
 
@@ -147,6 +147,7 @@ class _Thread:
                 ts = parse_ts(obj.get("timestamp"))
                 kind, payload = obj.get("type"), obj.get("payload")
                 if kind is not None and not isinstance(kind, str):
+                    session.skipped_lines += 1          # a record with a type that is not a name is not read
                     continue
                 if not isinstance(payload, dict):
                     # Early Codex versions wrote the item itself as the line, with no envelope.
@@ -171,6 +172,8 @@ class _Thread:
                 elif kind == "event_msg" and payload.get("type") == "item_completed":
                     if isinstance(payload.get("item"), dict):
                         self.completed(payload["item"], ts)
+                    else:
+                        session.skipped_lines += 1
                 elif kind == "event_msg" and payload.get("type") == "mcp_tool_call_end":
                     self.mcp_end(payload, ts)
         for state in list(self.scripts.values()):   # the log stops before these scripts returned
@@ -197,6 +200,7 @@ class _Thread:
     def item(self, item: dict, ts) -> None:
         itype = item.get("type")
         if not isinstance(itype, str):
+            self.session.skipped_lines += 1
             return
         call_id = str(item.get("call_id") or item.get("id") or "")
         # A forked thread starts with a copy of its parent's items. A copy has the same ID and the same content. A
@@ -348,8 +352,8 @@ class _Thread:
                 queue.remove(event)
 
     def more_output(self, event: Event, text: str) -> None:
-        if text:
-            event.output = (f"{event.output}\n{text}" if event.output else text)[:_KEEP]
+        if text and len(event.output or "") < MAX_RESULT:      # a result already cut was counted when it was cut
+            event.output = kept(self.session, f"{event.output}\n{text}" if event.output else text)
 
     # What Codex itself recorded
 
@@ -459,7 +463,7 @@ class _Thread:
             return
         for event in reversed(recent):
             if event.kind == MCP and event.tool == tool and event.output is None:
-                event.output = as_text(payload.get("result"))
+                event.output = kept(self.session, as_text(payload.get("result")))
                 return
         self.add(Event(MCP, ts=ts, tool=tool, server=server, args=as_args(call.get("arguments")),
                        text=json.dumps(call.get("arguments") or {}, ensure_ascii=False),

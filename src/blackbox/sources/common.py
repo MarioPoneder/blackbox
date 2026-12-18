@@ -13,8 +13,9 @@ from typing import BinaryIO, Iterator
 from ..model import COMMAND, FETCH, MCP, READ, SEARCH, SUBAGENT, TOOL, WRITE, Event, Session
 
 # A log is written by the agent, on a machine the agent controls, so its size and shape are not to be trusted.
-MAX_LINE = 64_000_000       # bytes of one line. The longest line seen in real logs is about 8 MB
-MAX_FILE = 16_000_000_000   # bytes read from one log. The largest real one seen is about 1 GB
+MAX_LINE = 64_000_000       # bytes of one line. A longer line is passed over and counted
+MAX_FILE = 16_000_000_000   # bytes read from one log
+MAX_RESULT = 400_000        # characters of one tool result that are kept. The rules read no further than this
 MAX_WHOLE = 256_000_000     # bytes of a log that is one JSON document and has to be read whole
 _DEPTH = 60                 # lists inside lists in message content. Deeper than this is not a message
 
@@ -97,6 +98,18 @@ def iter_jsonl(path: Path, problems: list[str] | None = None) -> Iterator[dict |
             problems.append(f"{path.name} is larger than {MAX_FILE // 1_000_000_000} GB: the rest was not read")
     except OSError as exc:
         problems.append(read_problem(path, exc))
+
+
+def kept(session: Session, text: str | None) -> str | None:
+    """A tool result as a reader keeps it: at most MAX_RESULT characters, and counted when it was longer.
+
+    A log of large results would otherwise be held in memory whole. The rules never read past MAX_RESULT, and a
+    report says how many results were cut, so that text past the cut is not taken for text that was checked.
+    """
+    if text is not None and len(text) > MAX_RESULT:
+        session.cut_results += 1
+        return text[:MAX_RESULT]
+    return text
 
 
 class tolerant:
