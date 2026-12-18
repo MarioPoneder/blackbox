@@ -216,8 +216,9 @@ def to_dict(results: list[tuple[Session, list[Finding]]], clock: Clock, show: Pa
             "events": [{"n": e.seq, "time": clock.iso(e.ts), "kind": e.kind, "tool": redact(e.tool),
                         **({"server": redact(e.server)} if e.server else {}), **({"subagent": True} if e.sub else {}),
                         **({"error": True} if e.error else {}), **({"note": e.note} if e.note else {}),
-                        # Redact before cutting, so that a token which crosses the cut is not left half shown.
-                        "text": show.text(redact(e.text[:20000])[:2000])} for e in s.events if e.kind != REPLY],
+                        # Redact the whole text, then cut: a token that crosses a cut is not left half shown, and a
+                        # long key replaced by its label cannot pull text from past an earlier cut into view.
+                        "text": show.text(redact(e.text)[:2000])} for e in s.events if e.kind != REPLY],
         } for s, fs in results],
     }
 
