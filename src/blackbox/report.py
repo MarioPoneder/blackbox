@@ -36,9 +36,9 @@ def stats(session: Session) -> dict:
     hosts: Counter = Counter()
     for e in session.events:
         if e.kind == COMMAND:
-            hosts.update(h for h in read_command(e.text).hosts if not is_local(h))
+            hosts.update(redact(h) for h in read_command(e.text).hosts if not is_local(h))
         elif e.kind in (FETCH, MCP):
-            hosts.update(h for h in hosts_in(e.text) if not is_local(h))
+            hosts.update(redact(h) for h in hosts_in(e.text) if not is_local(h))
     return {
         "prompts": session.count(PROMPT),
         "commands": session.count(COMMAND),
@@ -54,7 +54,7 @@ def stats(session: Session) -> dict:
 
 def _id(session: Session, width: int = 8) -> str:
     """A session ID comes from a file name or from inside the log, so it is shown like any other log text."""
-    return visible("".join(session.id.split()))[:width]
+    return visible(redact("".join(session.id.split())))[:width]
 
 
 def code(text: str) -> str:
@@ -186,8 +186,8 @@ def to_dict(results: list[tuple[Session, list[Finding]]], clock: Clock, show: Pa
     return {
         "tool": "blackbox", "version": __version__,
         "sessions": [{
-            "agent": s.agent, "id": s.id, "project": show(s.cwd), "model": s.model, "agent_version": s.version,
-            "approval": s.approval, "sandbox": s.sandbox, "clock": s.clock,
+            "agent": s.agent, "id": redact(s.id), "project": show(s.cwd), "model": redact(s.model),
+            "agent_version": redact(s.version), "approval": redact(s.approval), "sandbox": redact(s.sandbox), "clock": s.clock,
             "start": clock.iso(s.start), "end": clock.iso(s.end),
             "logs": [show(p) for p in s.paths], "skipped_lines": s.skipped_lines,
             "stats": stats(s),
@@ -195,8 +195,8 @@ def to_dict(results: list[tuple[Session, list[Finding]]], clock: Clock, show: Pa
                           "title": show.text(redact(f.title)), "evidence": show.text(redact(f.evidence)),
                           "count": f.count,
                           "event": f.seq} for f in fs],
-            "events": [{"n": e.seq, "time": clock.iso(e.ts), "kind": e.kind, "tool": e.tool,
-                        **({"server": e.server} if e.server else {}), **({"subagent": True} if e.sub else {}),
+            "events": [{"n": e.seq, "time": clock.iso(e.ts), "kind": e.kind, "tool": redact(e.tool),
+                        **({"server": redact(e.server)} if e.server else {}), **({"subagent": True} if e.sub else {}),
                         **({"error": True} if e.error else {}),
                         # Redact before cutting, so that a token which crosses the cut is not left half shown.
                         "text": show.text(redact(e.text[:20000])[:2000])} for e in s.events if e.kind != REPLY],

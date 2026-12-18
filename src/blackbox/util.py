@@ -113,8 +113,8 @@ class PathDisplay:
         """One path. Under home it is shown as ~/code/shop."""
         s = str(p)
         if self.home and (s == self.home or s.startswith(self.home + "/")):
-            return "~" + visible(s[len(self.home):])
-        return visible(s)
+            return "~" + visible(redact(s[len(self.home):]))    # a folder can be named after a token as well as anything else
+        return visible(redact(s))
 
     def text(self, s: str) -> str:
         """Free text, such as a command. Only the home folder is replaced. The rest is left as it was typed.

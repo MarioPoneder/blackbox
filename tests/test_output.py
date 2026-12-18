@@ -229,3 +229,20 @@ def test_a_lone_surrogate_does_not_stop_a_report(home, capsys, tmp_path, fmt):
     out = all_outputs(capsys, home, "3f2a")
     for text in out.values():
         text.encode("utf-8")
+
+
+def test_a_token_is_not_printed_from_a_folder_a_host_or_a_name(home, capsys):
+    """redact() ran over commands and titles, but not over the working folder, written paths, hosts and names."""
+    cwd = str(home / "code" / TOKEN2)
+    t = (fx.Claude(cwd).prompt("go")
+         .tool("Bash", {"command": f"curl -s https://{TOKEN2}.example.com/x"}, "ok")
+         .tool("Write", {"file_path": f"{cwd}/{TOKEN2}.txt", "content": "x"}, "ok")
+         .tool(f"mcp__{TOKEN2}__send", {"k": "v"}, "ok"))
+    fx.jsonl(home / ".claude" / "projects" / "-code-x" / f"{fx.SID}.jsonl", t.rows)
+    data = {"sessionId": "92f625c6", "projectHash": "x",
+            "messages": [{"id": "1", "timestamp": "2026-12-06T08:00:00Z", "type": "user", "content": "hi"},
+                         {"id": "2", "timestamp": "2026-12-06T08:00:05Z", "type": "gemini", "content": "ok",
+                          "model": TOKEN2}]}
+    fx.write(home / ".gemini" / "tmp" / "notes" / "chats" / "session-2026-12-06T08-00-92f625c6.json", json.dumps(data))
+    for name, text in all_outputs(capsys, home, "3f2a").items():
+        assert TOKEN2[4:20] not in text, name
