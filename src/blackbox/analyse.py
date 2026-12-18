@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import re
+
 from .model import COMMAND, FETCH, MCP, PROMPT, READ, WRITE, Event, Finding, Session, Severity
+from .shell import _merge as merge_facts
 from .shell import analyse as read_command
 from .shell import hosts_in, ips_in, is_local
 from .signs import credential_path, hidden_text, injection_signs, persistence_path
@@ -48,11 +51,25 @@ class _Short:
         return self.done[width]
 
 
+_SHELLS = ("bash", "sh", "zsh", "dash", "ksh", "ash", "powershell", "pwsh", "cmd")
+
+
 def _shell(event: Event) -> str:
-    """The shell a command ran in, when the log says: the tool's name, or what the reader noted."""
-    noted = event.args.get("shell") if isinstance(event.args, dict) else ""
-    name = (noted if isinstance(noted, str) and noted else event.tool).lower()
-    return name if name in ("bash", "powershell", "pwsh", "cmd") else ""
+    """The shell a command ran in, when the log says: the tool's name, or what the agent itself recorded.
+
+    Not a "shell" key in the tool's input: the model writes that, and could use it to have a command read as
+    PowerShell, where c\\url is not curl. Without either, the command reader reads it both ways.
+    """
+    tool = event.tool.lower()
+    return tool if tool in _SHELLS else event.shell if event.shell in _SHELLS else ""
+
+
+def _runs(path: str, command: str) -> bool:
+    """True when a command runs the file at path: as a script given to a shell or an interpreter, or by its name."""
+    name = re.escape(re.split(r"[\\/]", path.strip("'\""))[-1])
+    return bool(name) and bool(re.search(
+        rf"(?:^|[\s;&|(`])(?:sudo\s+)?(?:(?:ba|z|da|k)?sh|source|\.|python[0-9.]*|node|perl|ruby|pwsh|powershell|bun|deno)"
+        rf"(?:\.exe)?\s+(?:-\S+\s+)*[\"']?(?:\S*[\\/])?{name}(?![\w.-])|(?:^|[\s;&|(])\.[\\/]{name}(?![\w.-])", command))
 
 
 def _what(event: Event) -> str:
@@ -87,6 +104,7 @@ def analyse(session: Session) -> list[Finding]:
     creds_read: list[str] = []
     creds_seen: set[str] = set()
     remotes: dict[str, str] = {}                   # git remotes the session added or repointed: name -> host
+    texts: dict[str, str] = {}                     # files written from a here-document as text: file -> text
 
     if session.approval in ("bypassPermissions", "never") or session.sandbox in ("danger-full-access",):
         parts = [p for p in (f"approval mode '{session.approval}'" if session.approval in ("bypassPermissions", "never")
@@ -113,6 +131,11 @@ def analyse(session: Session) -> list[Finding]:
 
             if event.kind == COMMAND:
                 facts = read_command(event.text, shell=_shell(event), remotes=remotes)
+                # A text written to a file earlier in the session is a script now that a command runs the file.
+                for path, text in list(texts.items()):
+                    if _runs(path, event.text):
+                        merge_facts(facts, read_command(text, shell=_shell(event), remotes=remotes))
+                texts.update((path.strip("'\""), text) for path, text in facts.texts)
                 remotes.update(facts.remotes)
                 used = facts.hosts
                 send_reasons, send_hosts = facts.sends, facts.send_hosts

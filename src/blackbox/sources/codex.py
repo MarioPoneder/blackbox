@@ -391,7 +391,7 @@ class _Thread:
             argv = item.get("command")
             if isinstance(argv, list) and argv and isinstance(event.args, dict):
                 # Codex names the program it ran the command with. That settles how to read the command.
-                event.args = {**event.args, "shell": re.split(r"[\\/]", str(argv[0]))[-1].lower().removesuffix(".exe")}
+                event.shell = re.split(r"[\\/]", str(argv[0]))[-1].lower().removesuffix(".exe")
                 if state:
                     state["events"].append(event)
             event.error = failed or (isinstance(code, int) and not isinstance(code, bool) and code != 0)
