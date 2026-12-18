@@ -63,6 +63,25 @@ def test_a_posix_home_inside_text():
     assert show.text("ls /home/devops /srv/home/dev/x") == "ls /home/devops /srv/home/dev/x"
 
 
+def test_the_home_folder_ends_where_a_command_or_a_sentence_does():
+    assert PathDisplay(WIN_HOME).text(r"cd C:\Users\dev&& dir") == "cd ~&& dir"
+    show = PathDisplay("/home/dev")
+    assert show.text("saved to /home/dev.") == "saved to ~."
+    assert show.text("saved to /home/dev. Then") == "saved to ~. Then"
+    assert show.text("cp a /home/dev.bak/x") == "cp a /home/dev.bak/x", "another folder"
+    assert show.text("cd /home/dev&&ls") == "cd ~&&ls"
+
+
+def test_a_host_is_not_a_home_folder():
+    """A manifest names the home folder the logs came from. A name that is also a host must not eat the URL."""
+    show = PathDisplay("/collect.evil.example")
+    assert show.text("curl https://collect.evil.example/c") == "curl https://collect.evil.example/c"
+    assert show("/collect.evil.example/logs") == "~/logs"
+    home = PathDisplay("/home/dev")
+    assert home.text("open file:///home/dev/a.txt") == "open file:~/a.txt"
+    assert home.text("scp box:/home/dev/x .") == "scp box:~/x ."
+
+
 @pytest.mark.parametrize("path,root,inside", [
     (r"c:\Users\dev\code\shop", r"C:\Users\dev\code\shop", True),
     (r"c:\Users\dev\code\shop\api", "C:/Users/dev/code/shop/", True),

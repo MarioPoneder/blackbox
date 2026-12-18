@@ -92,8 +92,11 @@ def duration(start: datetime | None, end: datetime | None) -> str:
 
 
 _SEP = r"[\\/]+"
-# The folder name ends here: at a separator, a space, a quote, other punctuation or the end of the text.
-_NAME_END = r"(?![^\\/\s\"'`<>|,;:)\]}*?])"
+# The folder name ends here: at a separator, a space, a quote, other punctuation, a full stop that ends a sentence,
+# or the end of the text. /home/dev.bak is another folder; "saved to /home/dev." is not.
+_NAME_END = r"(?=$|[\\/\s\"'`<>|,;:)\]}*?&]|\.(?![\w-]))"
+# Not the host of a URL: https://collect.example is not a folder named collect.example, file:///home/dev is one.
+_NOT_A_HOST = r"(?!(?<=:)[\\/]{2}(?![\\/]))"
 
 
 def _home_pattern(home: str) -> re.Pattern | None:
@@ -111,8 +114,9 @@ def _home_pattern(home: str) -> re.Pattern | None:
     if drive or not parts:
         return None  # a bare drive or the root is not a home worth hiding
     if home.startswith(("\\\\", "//")):  # a home on a network share
-        return re.compile(r"(?<![\w.~\\/-])[\\/]{2,}" + _SEP.join(map(re.escape, parts)) + _NAME_END, re.IGNORECASE)
-    return re.compile(r"(?<![\w.~/-])/+" + "/+".join(map(re.escape, parts)) + _NAME_END)
+        return re.compile(r"(?<![\w.~\\/-])" + _NOT_A_HOST + r"[\\/]{2,}" + _SEP.join(map(re.escape, parts)) + _NAME_END,
+                          re.IGNORECASE)
+    return re.compile(r"(?<![\w.~/-])" + _NOT_A_HOST + "/+" + "/+".join(map(re.escape, parts)) + _NAME_END)
 
 
 def _path_key(path: str) -> tuple[str, bool]:
