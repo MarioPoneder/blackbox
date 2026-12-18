@@ -36,6 +36,10 @@ def collect(refs: list[SessionRef], home: Path, output: Path) -> dict:
                 for beside in (path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm")):
                     if beside.is_file():
                         files.setdefault(beside, []).append(f"{ref.agent} {ref.id}")
+    projects = home / ".gemini" / "projects.json"
+    if any(ref.agent == "Gemini CLI" for ref in refs) and projects.is_file():
+        # The Gemini reader takes a session's folder from this file. Without it a copy shows the project as unknown.
+        files.setdefault(projects, []).append("Gemini CLI projects")
     entries, skipped, names = [], [], set()
     # The archive is created here, and only if nothing stands at that path, not even a link that points nowhere.
     # What is created is remembered, so that a run that fails takes away its own file and nothing else.

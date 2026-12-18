@@ -328,3 +328,15 @@ def test_a_failed_run_takes_away_its_own_file_and_nothing_else(home, tmp_path, c
     with pytest.raises(SystemExit):
         main(["collect", "--since", "all", "--home", str(home), "-o", str(out)])
     assert out.read_text(encoding="utf-8") == "not ours"
+
+
+def test_a_gemini_session_keeps_its_project_in_the_copy(home, tmp_path, capsys):
+    """Gemini names a session's folder in ~/.gemini/projects.json. Left out of the archive, the copy said "unknown"."""
+    fx.gemini_session(home)
+    archive = tmp_path / "evidence.zip"
+    code, manifest, _ = collected(capsys, home, archive)
+    assert "home/.gemini/projects.json" in [e["archive_path"] for e in manifest["files"]]
+    with zipfile.ZipFile(archive) as z:
+        z.extractall(tmp_path / "case")
+    assert main(["scan", "--home", str(tmp_path / "case" / "home"), "--since", "all", "--verbose"]) == 0
+    assert "Project: `~/code/notes`" in capsys.readouterr().out
