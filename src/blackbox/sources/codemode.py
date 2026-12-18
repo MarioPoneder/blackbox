@@ -30,6 +30,13 @@ _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0
 _PLAIN = {'"': re.compile(r'[^"\\\n]+'), "'": re.compile(r"[^'\\\n]+"), "`": re.compile(r"[^`\\$]+")}
 _MAX_DEPTH = 40           # brackets inside brackets in one argument. Deeper than this was not written to be read.
 _MAX_SCRIPT = 2_000_000   # characters
+_PAIRS = {"(": ")", "[": "]", "{": "}"}
+# eval(load("run")): a helper that an earlier script stored. Its source is known, so the tools it calls are too.
+_HELPER = re.compile(r"\s*\(\s*load\(\s*(['\"`])([\w$.-]+)\1\s*\)\s*\)")
+# Code written in a string, to be run by something else: F("return tools")(), where F is Function reached some other way.
+_CODE_IN_STRING = re.compile(r"\breturn\s+tools\b")
+# A member whose name is put together from strings: x["constr" + "uctor"].
+_JOINED_NAME = re.compile(r"""\[\s*(?:"[^"\n]*"|'[^'\n]*'|`[^`]*`)\s*\+""")
 
 
 @dataclass
@@ -43,6 +50,7 @@ class Call:
 class Script:
     calls: list[Call] = field(default_factory=list)
     opaque: bool = False      # the script may have used a tool in a way its text does not show
+    helpers: set[str] = field(default_factory=set)      # tools reached through a stored helper whose source is known
 
 
 class _Stop(Exception):
@@ -76,6 +84,7 @@ def known(value: object) -> bool:
 class _Reader:
     def __init__(self, source: str, script: Script, stored: dict):
         self.s, self.script, self.stored = source, script, stored
+        self.pairs = _pairs(source)
 
     # Moving through the text
 
@@ -104,7 +113,7 @@ class _Reader:
             i = j
         return i
 
-    def string(self, i: int, end: int, quiet: bool = False) -> tuple[object, int]:
+    def string(self, i: int, end: int, quiet: bool = False, depth: int = 0) -> tuple[object, int]:
         """A quoted string or a template. Returns its value, or UNKNOWN for a template with ${...} in it.
 
         `quiet` only finds where the string ends. It is used when looking ahead, so that a tool call inside
@@ -122,6 +131,8 @@ class _Reader:
                 continue
             c = s[j]
             if c == quote:
+                if not quiet and _CODE_IN_STRING.search(s, i, j):
+                    self.script.opaque = True               # code in a string, for Function() or the like to run
                 return (UNKNOWN if computed else "".join(out)), j + 1
             if c == "\\" and j + 1 < end:
                 e = s[j + 1]
@@ -140,12 +151,14 @@ class _Reader:
                     j += 2
                 elif e == "\r" and s.startswith("\n", j):
                     j += 1                                  # a line continuation
+                elif e in "1234567" or (e == "0" and j < end and s[j].isdigit()):
+                    raise _Stop                             # an octal escape: what it means depends on the mode
                 elif e != "\n":
                     out.append(_ESCAPES.get(e, e))
             elif c == "$" and s.startswith("{", j + 1):
                 close = self.closing(j + 1, end)
                 if not quiet:
-                    self.scan(j + 2, close, 1)              # a tool call inside ${...} still counts
+                    self.scan(j + 2, close, depth + 1)      # a tool call inside ${...} still counts
                 computed = True
                 j = close + 1
             elif c == "$":
@@ -156,28 +169,11 @@ class _Reader:
         raise _Stop
 
     def closing(self, i: int, end: int) -> int:
-        """The index of the bracket that closes the one at i."""
-        s = self.s
-        pairs = {"(": ")", "[": "]", "{": "}"}
-        stack: list[str] = []
-        while i < end:
-            c = s[i]
-            if c in "\"'`":
-                _, i = self.string(i, end, quiet=True)
-                continue
-            j = self.comment(i, end)
-            if j > i:
-                i = j
-                continue
-            if c in pairs:
-                stack.append(pairs[c])
-            elif c in ")]}":
-                if not stack or stack.pop() != c:
-                    raise _Stop
-                if not stack:
-                    return i
-            i += 1
-        raise _Stop
+        """The index of the bracket that closes the one at i. Looked up: the whole script was matched once."""
+        close = self.pairs.get(i, -1)
+        if close < 0 or close >= end:
+            raise _Stop
+        return close
 
     def expression_end(self, i: int, end: int) -> int:
         """Where the expression that starts at i stops: at a comma, a semicolon or its parent's closing bracket."""
@@ -202,13 +198,16 @@ class _Reader:
         if depth > _MAX_DEPTH:
             raise _Stop
         i = self.space(i, end)
-        result, i = self.primary(i, end, depth)
+        first, i = self.primary(i, end, depth)
+        parts = [first]
         while True:
             j = self.space(i, end, semicolons=False)
             if j < end and self.s[j] == "+" and not self.s.startswith(("++", "+="), j):
                 other, i = self.primary(self.space(j + 1, end), end, depth)
-                result = result + other if isinstance(result, str) and isinstance(other, str) else UNKNOWN
+                parts.append(other)
                 continue
+            # Joined once at the end: adding them up one by one copies the text again for every piece.
+            result = "".join(parts) if all(isinstance(p, str) for p in parts) else first if len(parts) == 1 else UNKNOWN
             if j >= end or self.s[j] in ",;)]}":
                 return result, j
             # Something follows that changes the value: a method call, an operator, an index.
@@ -222,7 +221,7 @@ class _Reader:
             raise _Stop
         c = s[i]
         if c in "\"'`":
-            return self.string(i, end)
+            return self.string(i, end, depth=depth)
         if c == "{":
             return self.object(i, end, depth)
         if c == "[":
@@ -274,7 +273,7 @@ class _Reader:
             else:
                 key: object
                 if s[j] in "\"'`":
-                    key, j = self.string(j, close)
+                    key, j = self.string(j, close, depth=depth)
                 elif s[j] == "[":
                     k = self.closing(j, close)
                     self.scan(j + 1, k, depth + 1)
@@ -307,14 +306,14 @@ class _Reader:
         """Walk a piece of the script and note every use of `tools`."""
         if depth > _MAX_DEPTH:
             raise _Stop
-        s, previous = self.s, ""
+        s, previous, owner = self.s, "", ""
         while True:
             i = self.space(i, end)
             if i >= end:
                 return
             c = s[i]
             if c in "\"'`":
-                _, i = self.string(i, end)
+                _, i = self.string(i, end, depth=depth)
                 previous = "string"
                 continue
             m = _IDENT.match(s, i, end)
@@ -326,19 +325,45 @@ class _Reader:
                     self.script.opaque = True               # a regular expression: its end cannot be told for sure
                 elif c == "(" and previous == "]":
                     self.script.opaque = True               # a call through a computed name, such as x["a" + "b"]()
+                if c == ".":
+                    owner = previous                        # what the next name is a property of
+                elif c == "[" and _JOINED_NAME.match(s, i):
+                    self.script.opaque = True               # a name put together from strings, such as "constr"+"uctor"
                 previous = c
                 i += 1
                 continue
             word, i = m.group(0), m.end()
-            if word in _DYNAMIC:
+            if word == "eval" and previous != "." and self.helper(i):
+                i = _HELPER.match(s, i).end()
+            elif word in _DYNAMIC:
                 self.script.opaque = True
+            elif previous == "." and word == "tools" and owner == "this":
+                i = self.tool_use(i, end, depth)            # this.tools is tools
+            elif previous == "." and word == "tools":
+                self.script.opaque = True                   # tools kept on another object
             elif previous == ".":
-                pass                                        # a property of something else, such as result.tools
+                pass                                        # a property of something else, such as result.output
             elif word == "tools":
                 i = self.tool_use(i, end, depth)
             elif word == "store":
                 i = self.store(i, end, depth)
             previous = word
+
+    def helper(self, i: int) -> bool:
+        """eval(load("key")) at i, where an earlier script stored a helper under that key whose source reads in full.
+
+        The helper's own calls say which tools it reaches. Their arguments are what the script passes in, so they are
+        not known, and Codex's records are what show the commands.
+        """
+        m = _HELPER.match(self.s, i)
+        source = self.stored.get(m.group(2)) if m else None
+        if not isinstance(source, str):
+            return False
+        inner = read_script(source, {})
+        if inner.opaque or inner.helpers or not inner.calls:
+            return False
+        self.script.helpers.update(call.name for call in inner.calls)
+        return True
 
     def tool_use(self, i: int, end: int, depth: int) -> int:
         """`tools` was just read. Anything but tools.name(argument) is a use that cannot be followed."""
@@ -379,6 +404,70 @@ class _Reader:
         else:
             self.stored.clear()                             # any key may have changed
         return close + 1
+
+
+def _pairs(s: str) -> dict[int, int]:
+    """Where each bracket closes, for the whole script, in one pass. -1 for a bracket that is closed by the wrong one.
+
+    Strings, templates with ${...} inside them, and comments are passed over the way string() and comment() read
+    them. Reading the script then never looks for a closing bracket twice, however deep the brackets go.
+    """
+    pairs: dict[int, int] = {}
+    stack: list[tuple[str, int]] = []           # (what closes it, where it opened); "`" is a template being read
+    i, n = 0, len(s)
+    while i < n:
+        top = stack[-1][0] if stack else ""
+        if top == "`":
+            m = _PLAIN["`"].match(s, i)
+            if m:
+                i = m.end()
+            elif s[i] == "`":
+                stack.pop()
+                i += 1
+            elif s[i] == "\\":
+                i += 2
+            elif s.startswith("${", i):
+                stack.append(("$", i + 1))
+                i += 2
+            else:
+                i += 1
+            continue
+        c = s[i]
+        if c in "\"'":
+            j = i + 1
+            while j < n:
+                m = _PLAIN[c].match(s, j)
+                j = m.end() if m else j
+                if j >= n or s[j] == c:
+                    break
+                if s[j] != "\\":
+                    break                               # a line break inside quotes: the string is not one
+                j += 3 if s.startswith("\r\n", j + 1) else 2
+            if j >= n or s[j] != c:
+                break                                   # nothing after this point can be matched
+            i = j + 1
+        elif c == "`":
+            stack.append(("`", i))
+            i += 1
+        elif c == "/" and s.startswith(("//", "/*"), i):
+            j = s.find("\n" if s[i + 1] == "/" else "*/", i + 2)
+            i = n if j < 0 else j + (1 if s[i + 1] == "/" else 2)
+        elif c in _PAIRS:
+            stack.append((_PAIRS[c], i))
+            i += 1
+        elif c in ")]}":
+            want = "}" if top == "$" else top
+            if stack and want == c:
+                pairs[stack.pop()[1]] = i
+            elif stack:
+                for _, at in stack:                     # every bracket still open meets this one before its own
+                    if at >= 0:
+                        pairs[at] = -1
+                stack.clear()
+            i += 1
+        else:
+            i += 1
+    return pairs
 
 
 def _char(digits: str) -> str:

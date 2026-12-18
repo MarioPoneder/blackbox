@@ -14,6 +14,7 @@ What the agent did is logged in up to three ways, and a rollout can hold any mix
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import deque
@@ -35,6 +36,11 @@ _CELL = re.compile(r"Script running with cell ID (\S+)")
 _SCRIPT_HEAD = re.compile(r"Script (?:completed|failed)\n(?:Wall time [^\n]*\n)?(?:Output:\n?)?")   # Codex's own lines
 _PARENT = re.compile(r'"(?:parent_thread_id|forked_from_id)"\s*:\s*"([0-9a-f-]{36})"')
 _AGENT_TOOLS = {"spawn_agent", "followup_task", "send_message"}
+# Tools whose every call Codex records itself, as a CommandExecution, a FileChange, an McpToolCall, a web fetch or an
+# ImageView. Input typed into a running command with write_stdin, among others, is not recorded.
+_RECORDED = {"exec_command", "shell", "shell_command", "local_shell", "apply_patch", "view_image", "web__run"}
+# The argument that holds the command, for the tools that run one. make_event() reads the first that is there.
+_COMMAND_KEYS = ("command", "cmd", "script")
 # Codex hands the project's AGENTS.md to the model as a user message. A file wrote it, not a person.
 _INSTRUCTIONS = re.compile(r"# AGENTS\.md instructions for ([^\n]*)\n")
 
@@ -150,7 +156,8 @@ class _Thread:
                     continue
             if kind == "session_meta":
                 if first:   # a forked thread repeats its parent's first line as its second
-                    self.sub = self.sub or bool(payload.get("parent_thread_id") or payload.get("forked_from_id"))
+                    self.sub = _helper_thread(payload, self.sub or bool(payload.get("parent_thread_id")
+                                                                        or payload.get("forked_from_id")))
                     if not self.sub or not session.cwd:
                         session.cwd = session.cwd or str(payload.get("cwd") or "")
                         session.version = session.version or str(payload.get("cli_version") or "")
@@ -189,7 +196,9 @@ class _Thread:
         if not isinstance(itype, str):
             return
         call_id = str(item.get("call_id") or item.get("id") or "")
-        key = (itype, item.get("id") or item.get("call_id"))
+        # A forked thread starts with a copy of its parent's items. A copy has the same ID and the same content. A
+        # file that only claims the ID of an item, with other content, is not a copy and is read.
+        key = (itype, item.get("id") or item.get("call_id"), _digest(item))
         if isinstance(key[1], str) and key[1]:
             if key in self.seen:
                 return
@@ -279,19 +288,18 @@ class _Thread:
 
     def script(self, call_id: str, source: str, ts) -> None:
         script = read_script(source, self.stored)
-        state = {"id": call_id, "source": source, "ts": ts, "opaque": script.opaque, "events": [], "held": [],
-                 "queue": deque(), "items": 0}
+        state = {"id": call_id, "source": source, "ts": ts, "opaque": script.opaque, "helpers": script.helpers,
+                 "events": [], "held": [], "queue": deque(), "items": 0}
         for call in script.calls:
             args = call.args if isinstance(call.args, dict) else (
                 as_args(call.args) if isinstance(call.args, str) and call.name != "apply_patch" else {"input": call.args})
-            readable = known(args.get("cmd")) if call.name == "exec_command" else known(call.args)
-            if not readable:
-                # Shown as written, and only if Codex itself logged nothing for this script.
-                shown = {k: v for k, v in args.items() if known(v)} | {"input": call.source}
+            if not _readable(call.name, call.args, args):
+                # Shown as written. A call to a tool that Codex records is left to the record, when there is one.
+                shown = {k: v for k, v in args.items() if known(v) and k != "..."} | {"input": call.source}
                 event = self.tool_event(call.name, shown, "", ts)
-                event.text = event.text if event.kind in (MCP, TOOL) else call.source
+                event.text = event.text if event.kind in (MCP, TOOL) else call.source or f"{call.name}()"
                 event.note = "computed, shown as written"
-                state["held"].append(event)
+                state["held"].append((event, _recorded(call.name)))
                 continue
             event = self.add(self.tool_event(call.name, _plain(args), "", ts))
             state["events"].append(event)
@@ -302,16 +310,24 @@ class _Thread:
         self.scripts[call_id] = state
 
     def script_done(self, state: dict, output: str | None) -> None:
-        """The script returned, or the log ended. `output` is what the model was given back."""
+        """The script returned, or the log ended. `output` is what the model was given back.
+
+        Codex's records show every command, file change, MCP call and fetch that ran, whatever the script did to
+        reach them. They do not show input typed with write_stdin, or a call to any other tool. So a script is
+        followed when its text reads in full, or when it reached only tools that Codex records and Codex recorded
+        something while it ran. One record does not vouch for a script that hid how it used the tools.
+        """
         self.scripts.pop(state["id"], None)
-        if not state["items"]:
-            for event in state["held"]:
-                state["events"].append(self.add(event))
-            if state["opaque"]:
-                state["events"].append(self.add(Event(
-                    TOOL, ts=state["ts"], tool="exec", text=state["source"], note="script not followed")))
-            if state["opaque"] or state["held"]:
-                self.session.unread_scripts += 1
+        recorded = state["items"] > 0
+        held = [event for event, by_record in state["held"] if not (recorded and by_record)]
+        for event in held:
+            state["events"].append(self.add(event))
+        helpers_left = {t for t in state["helpers"] if not (recorded and _recorded(t))}
+        if state["opaque"] or helpers_left:
+            state["events"].append(self.add(Event(
+                TOOL, ts=state["ts"], tool="exec", text=state["source"], note="script not followed")))
+        if state["opaque"] or held or helpers_left:
+            self.session.unread_scripts += 1
         cell = _CELL.match(output or "")
         output = _SCRIPT_HEAD.sub("", output or "", count=1) if not cell else output
         readers = [e for e in state["events"] if e.kind != WRITE]
@@ -344,9 +360,10 @@ class _Thread:
         if itype == "Extension" and not str(item.get("kind", "")).startswith("web."):
             return
         if isinstance(iid, str) and iid:
-            if ("item", iid) in self.seen:
+            key = ("item", iid, _digest(item))
+            if key in self.seen:
                 return
-            self.own.add(("item", iid))
+            self.own.add(key)
         state = next(reversed(self.scripts.values()), None)     # the script that is running, if one is
         if state:
             state["items"] += 1
@@ -461,6 +478,48 @@ def _output(raw: object) -> tuple[str, int | None]:
     text = as_text(raw)
     m = re.match(r"Exit code: (\d+)", text)
     return text, int(m.group(1)) if m else None
+
+
+def _helper_thread(meta: dict, default: bool) -> bool:
+    """Whether a thread is a sub-agent or a reviewer, as its first line says. A thread a person forked is theirs.
+
+    Current rollouts say where a thread came from: thread_source "user", "subagent" or "guardian_review", and a
+    source that names the sub-agent. Older ones say neither, and then a thread with a parent is a helper's.
+    """
+    source, thread = meta.get("source"), meta.get("thread_source")
+    if isinstance(source, dict) and "subagent" in source:
+        return True
+    if isinstance(thread, str) and thread:
+        return thread != "user"
+    return default
+
+
+def _digest(item: dict) -> str:
+    try:
+        text = json.dumps(item, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
+        return ""
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def _recorded(tool: str) -> bool:
+    return tool in _RECORDED or tool.startswith("mcp__")
+
+
+def _readable(name: str, raw: object, args: dict) -> bool:
+    """True when a call's arguments are written out far enough to say what it does.
+
+    A command must be there as text. Other arguments, such as a computed max_output_tokens, may be computed. A
+    variable, a spread ({...a}) or a computed key ({[k]: v}) could hold the command, so none of them is.
+    """
+    if raw is UNKNOWN or "..." in args:
+        return False
+    if name == "exec_command":
+        command = next((args[k] for k in _COMMAND_KEYS if k in args), None)
+        return isinstance(command, (str, list)) and known(command)
+    if name == "write_stdin":
+        return "chars" not in args or isinstance(args["chars"], str) or args["chars"] is None
+    return known(raw)
 
 
 def _plain(value: object) -> object:
