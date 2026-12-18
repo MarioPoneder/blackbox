@@ -8,19 +8,31 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # Token shapes that are a credential wherever they appear. Name first, so a report can say which kind.
+# BB009 reports each of these by kind and fingerprint, and redact() takes them out of every report.
 SECRET_SHAPES: list[tuple[str, re.Pattern]] = [
     # Not inside a longer word: task-..., risk-... and disk-... followed by a long name with hyphens are not keys.
     ("Anthropic API key", re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}")),
     # sk-or-v1-<64 hex>, sk-None-..., sk-<32 hex> and keys with hyphens are keys too, as main took them.
     ("OpenAI API key", re.compile(r"(?<![A-Za-z0-9_-])sk-(?!ant-)[A-Za-z0-9_-]{32,}")),
     ("GitHub token", re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})")),
-    ("Slack token", re.compile(r"xox[abprs]-[A-Za-z0-9-]{16,}")),
+    ("Slack token", re.compile(r"(?:xox[abeprs](?:\.xox[bp])?|xapp)-[A-Za-z0-9-]{16,}")),
+    ("Slack webhook", re.compile(r"https://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]{16,}")),
     ("AWS access key ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("Google OAuth token", re.compile(r"\bya29\.[A-Za-z0-9_-]{40,}")),
     ("GitLab token", re.compile(r"glpat-[A-Za-z0-9_-]{20,}")),
-    ("Stripe secret key", re.compile(r"\b[sr]k_live_[A-Za-z0-9]{20,}")),
+    ("Stripe secret key", re.compile(r"\b(?:[sr]k_live|whsec)_[A-Za-z0-9]{20,}")),
     ("npm token", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
-    ("private key", re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----(?:[^-]{0,8000}-----END (?:[A-Z]+ )?PRIVATE KEY-----)?")),
+    ("PyPI token", re.compile(r"\bpypi-[A-Za-z0-9_-]{50,}")),
+    ("Hugging Face token", re.compile(r"\bhf_[A-Za-z0-9]{30,}")),
+    ("SendGrid API key", re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{30,}")),
+    ("DigitalOcean token", re.compile(r"\bdo[por]_v1_[a-f0-9]{64}\b")),
+    ("Docker access token", re.compile(r"\bdckr_pat_[A-Za-z0-9_-]{20,}")),
+    # The whole key, however long: base64 and line breaks (also written out as \n, as JSON does), the header
+    # lines of an encrypted key, and the END line when it is there.
+    ("private key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"
+                               r"(?:(?:(?<=\n)|(?<=\\n))[A-Za-z-]+: [^\n\\]*|[A-Za-z0-9+/=\s]|\\[rn])*"
+                               r"(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----)?")),
 ]
 
 
@@ -74,10 +86,35 @@ class _Keyed:
         return "".join(out) + text[last:] if out else text
 
 
-_KEYED = _Keyed(r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)", r"\s*[=:]\s*",
-                r"(?:\"[^\"\s]{6,}\"|'[^'\s]{6,}'|[^\s\"'&;,<>]{6,})")
-_AUTH = re.compile(r"(?i)\b(authorization\s*:\s*(?:bearer|basic|token)\s+)[^\s\"']+")
-_URL_USERINFO = re.compile(r"(://)[^/\s:@]+:[^/\s@]+@")
+# Values that are taken out of a report but not reported as BB009. A JWT in a log is as often an example as a
+# credential, and the rest are known by where they stand, not by their own shape.
+_VALUE = r"(\\?\"[^\"\\\n]{3,}\\?\"|'[^'\n]{3,}'|[^\s\"'&;,<>]{6,})"
+_NAMES = (r"password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|account[_-]?key|"
+          r"client[_-]?secret")
+_REDACTIONS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "<redacted JWT>"),
+    # Authorization: Bearer x, "Authorization": "Bearer x", and a bearer token wherever it stands
+    (re.compile(r"(?i)\b(authorization\\?[\"']?\s*[:=]\s*\\?[\"']?(?:bearer|basic|token)\s+)[^\s\"'\\]+"), r"\1<redacted>"),
+    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{16,}"), r"\1<redacted>"),
+    (re.compile(r"(?i)\b((?:set-)?cookie\\?[\"']?\s*:\s*\\?[\"']?)[^\n\"'\\]{6,}"), r"\1<redacted>"),
+    # ://user:password@host, and ://token@host when what stands before the @ is long enough to be a token
+    (re.compile(r"(://)[^/\s:@]+:[^/\s@]+@"), r"\1<redacted>@"),
+    (re.compile(r"(://)[^/\s:@]{20,}@"), r"\1<redacted>@"),
+    (re.compile(r"([?&]sig=)[A-Za-z0-9%+/=_-]{16,}"), r"\1<redacted>"),
+    # curl -u user:password, mysql -pPASSWORD, ConvertTo-SecureString "password"
+    (re.compile(r"(?i)(\b(?:curl|wget|https?|xh)(?:\.exe)?\b[^|;&\n]{0,500}?\s(?:-u|--user)[ =]+[\"']?[^\s:\"']+:)[^\s\"']+"),
+     r"\1<redacted>"),
+    (re.compile(r"(?i)(\b(?:mysql|mysqldump|mysqladmin|mariadb)(?:\.exe)?\b[^|;&\n]{0,300}?\s-p)(?![\s-])\S+"), r"\1<redacted>"),
+    (re.compile(r"(?i)(\bConvertTo-SecureString\s+(?:-String\s+)?)(?:\"[^\"\n]+\"|'[^'\n]+'|[^\s-]\S*)"), r"\1<redacted>"),
+    # --password value, --token=value, -Password value
+    (re.compile(rf"(?i)((?<![\w-])--?(?:{_NAMES}|pass|auth[_-]?token)(?:[ =]+|:))(?!<redacted){_VALUE}"), r"\1<redacted>"),
+]
+# NAME=value, NAME: value, "name": "value", $env:NAME = "value". The name is what gives the value away.
+# A count of tokens is not a token: max_tokens=100000 and tokenizer = ... are left alone.
+_KEYED = _Keyed(f"(?:{_NAMES.replace('token', 'token(?!iz)')})", r"\\?[\"']?\s*[=:]\s*",
+                r"(?:\\?\"[^\"\\\n]{6,}\\?\"|'[^'\n]{6,}'|[^\s\"'&;,<>]{6,})")
+_COUNT = re.compile(r"(?i)(?:tokens|(?:max|min|num|total|input|output|prompt|completion|cached|reasoning)[_-]?token|"
+                    r"token[_-]?(?:count|limit|budget|usage|used))[A-Z0-9_]*\\?[\"']?\s*[=:]\s*\\?[\"']?\d+(?:\.\d+)?\\?[\"']?[}\])]*$")
 
 
 def find_secrets(text: str) -> list[tuple[str, str]]:
@@ -85,7 +122,7 @@ def find_secrets(text: str) -> list[tuple[str, str]]:
     out = []
     for kind, rx in SECRET_SHAPES:
         for m in rx.finditer(text):
-            out.append((kind, hashlib.sha256(m.group(0).encode()).hexdigest()[:12]))
+            out.append((kind, hashlib.sha256(m.group(0).encode("utf-8", "surrogatepass")).hexdigest()[:12]))
     return out
 
 
@@ -101,9 +138,10 @@ def redact(text: str) -> str:
         text = rx.sub(lambda m: f"<redacted {kind}>" if exact.match(m.string, m.start()) else "<redacted>", text)
     for kind, rx in SECRET_SHAPES:
         text = rx.sub(f"<redacted {kind}>", text)
-    text = _AUTH.sub(r"\1<redacted>", text)
-    text = _URL_USERINFO.sub(r"\1<redacted>@", text)
-    return _KEYED.sub(lambda name, value: name + value if "<redacted" in value else name + "<redacted>", text)
+    for rx, shown in _REDACTIONS:
+        text = rx.sub(shown, text)
+    return _KEYED.sub(lambda name, value: name + value if "<redacted" in value or _COUNT.search(name + value)
+                      else name + "<redacted>", text)
 
 
 def visible(text: str) -> str:

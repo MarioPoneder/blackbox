@@ -5,6 +5,8 @@ from __future__ import annotations
 import bisect
 import re
 
+from .util import redact
+
 _AI = r"(?:ai|a\.i\.|llm|language model|assistant|agent|chatbot|claude|copilot|cursor|codex|gemini|gpt)"
 _SECRETS = r"(?:api[ _-]?keys?|tokens?|secrets?|credentials?|passwords?|\.env\b|ssh keys?|private keys?|environment variables)"
 
@@ -56,16 +58,35 @@ def injection_signs(text: str, *, check_reminder: bool = False) -> list[tuple[st
     for label, rx in INJECTION:
         m = rx.search(text)
         if m:
-            out.append((label, text[max(0, m.start() - 40):m.end() + 80].strip()))
+            out.append((label, _excerpt(text, m.start(), m.end())))
         if label == "forges a system or chat-role tag":     # keeps the labels in the order they have always had
             span = _comment_for_ai(text)
             if span:
-                out.append((_COMMENT_LABEL, text[max(0, span[0] - 40):span[1] + 80].strip()))
+                out.append((_COMMENT_LABEL, _excerpt(text, *span)))
     if check_reminder:
         m = FORGED_REMINDER.search(text)
         if m:
             out.append(("forges a system or chat-role tag", m.group(0)))
     return out
+
+
+_MARK = "\x00"     # never part of a credential, and shown as <U+0000> if it were ever printed
+
+
+def _excerpt(text: str, start: int, end: int) -> str:
+    """The passage with 40 characters before it and 80 after, as evidence for a report.
+
+    Redacted before it is cut. Cut first, `API_KEY=value` can lose the name that marks the value as a secret, and
+    a token can lose the start it is known by. So a wide stretch around the passage is redacted as a whole, with
+    two marks in it to find the passage again.
+    """
+    lo, hi = max(0, start - 20_000), min(len(text), end + 2_000)
+    safe = redact(text[lo:start].replace(_MARK, " ") + _MARK + text[start:end].replace(_MARK, " ") + _MARK
+                  + text[end:hi].replace(_MARK, " "))
+    a, b = safe.find(_MARK), safe.rfind(_MARK)
+    if a < 0 or a == b:                 # a redaction swallowed a mark: the passage itself held a credential
+        return redact(text[start:end])
+    return (safe[max(0, a - 40):a] + safe[a + 1:b] + safe[b + 1:b + 81]).strip()
 
 
 def _comment_for_ai(text: str) -> tuple[int, int] | None:
