@@ -125,22 +125,33 @@ KEPT = [
     "docker run -u 1000:1000 -e NODE_ENV=test image",
     "sort -u names.txt | head",
     "PWD=/home/dev/code/shop",
-    "max_tokens=100000 and total_tokens: 1234567",
-    '{"max_output_tokens": 250000, "token_count": 1048576}',
-    "tokenizer = AutoTokenizer.from_pretrained('acme/model')",
     "author: Jane Doe <jane@example.com>",
     "https://github.com/acme/shop/pull/12",
     "git clone https://git@example.com/acme/shop.git",
     "sha256 fingerprint " + made(12, HEX),
     "commit " + made(40, HEX),
     "docker login --password-stdin registry.example.com",
-    "cat notes/task-" + made(32, HEX) + "-report.md",
 ]
 
 
 @pytest.mark.parametrize("text", KEPT, ids=[t[:40] for t in KEPT])
 def test_what_is_not_a_credential_is_left_alone(text):
     assert redact(text) == text
+
+
+# main hid these, by the name before the value or by the "sk-" inside a word. They are not credentials to rotate, but a
+# report must never show what main's reports hid, so they stay hidden: a report may show less, never more.
+HIDDEN_AS_MAIN_DID = [
+    "max_tokens=100000 and total_tokens: 1234567",
+    '{"max_output_tokens": 250000, "token_count": 1048576}',
+    "tokenizer = AutoTokenizer.from_pretrained('acme/model')",
+    "cat notes/task-" + made(32, HEX) + "-report.md",
+]
+
+
+@pytest.mark.parametrize("text", HIDDEN_AS_MAIN_DID, ids=[t[:40] for t in HIDDEN_AS_MAIN_DID])
+def test_what_main_hid_is_hidden_but_not_reported(text):
+    assert find_secrets(text) == [] and redact(text) != text and "API key" not in redact(text)
 
 
 def test_only_token_shapes_are_reported_as_credentials():

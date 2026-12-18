@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import re
 from datetime import datetime, timedelta, timezone
@@ -87,34 +88,61 @@ class _Keyed:
 
 
 # Values that are taken out of a report but not reported as BB009. A JWT in a log is as often an example as a
-# credential, and the rest are known by where they stand, not by their own shape.
-_VALUE = r"(\\?\"[^\"\\\n]{3,}\\?\"|'[^'\n]{3,}'|[^\s\"'&;,<>]{6,})"
+# credential, and the rest are known by where they stand, not by their own shape. Each pattern names the part it
+# hides "v"; without that group, the whole match is hidden.
+_QUOTED = r"""\\?"(?:\\.|[^"\\\n])*?\\?"|'[^'\n]*'"""
+# A value given away by its name: quoted, with escaped quotes inside, or bare up to white space. Commas, ampersands
+# and semicolons are part of it: a password may hold them, and hiding a little more is the safe side.
+_VALUE = rf"(?:{_QUOTED}|[^\s\"'])+"
 _NAMES = (r"password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|account[_-]?key|"
           r"client[_-]?secret")
-_REDACTIONS: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "<redacted JWT>"),
+_REDACTIONS: list[tuple[re.Pattern, str]] = [(re.compile(rx), label) for rx, label in [
+    (r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "JWT"),
     # Authorization: Bearer x, "Authorization": "Bearer x", and a bearer token wherever it stands
-    (re.compile(r"(?i)\b(authorization\\?[\"']?\s*[:=]\s*\\?[\"']?(?:bearer|basic|token)\s+)[^\s\"'\\]+"), r"\1<redacted>"),
-    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{16,}"), r"\1<redacted>"),
-    (re.compile(r"(?i)\b((?:set-)?cookie\\?[\"']?\s*:\s*\\?[\"']?)[^\n\"'\\]{6,}"), r"\1<redacted>"),
+    (r"(?i)\bauthorization\\?[\"']?\s*[:=]\s*\\?[\"']?(?:bearer|basic|token)\s+(?P<v>[^\s\"'\\]+)", ""),
+    (r"(?i)\bbearer\s+(?P<v>[A-Za-z0-9._~+/=-]{16,})", ""),
+    # Cookie: a=1; b=2. Up to white space, so that a header that ends a line does not take the next line with it
+    (r"(?i)\b(?:set-)?cookie\\?[\"']?\s*:\s*\\?[\"']?(?P<v>[^\s;\"'\\]{6,}(?:;\s*[^\s;\"'\\]+)*)", ""),
     # ://user:password@host, and ://token@host when what stands before the @ is long enough to be a token
-    (re.compile(r"(://)[^/\s:@]+:[^/\s@]+@"), r"\1<redacted>@"),
-    (re.compile(r"(://)[^/\s:@]{20,}@"), r"\1<redacted>@"),
-    (re.compile(r"([?&]sig=)[A-Za-z0-9%+/=_-]{16,}"), r"\1<redacted>"),
+    (r"://(?P<v>[^/\s:@]+:[^/\s@]+)@", ""),
+    (r"://(?P<v>[^/\s:@]{20,})@", ""),
+    (r"[?&]sig=(?P<v>[A-Za-z0-9%+/=_-]{16,})", ""),
     # curl -u user:password, mysql -pPASSWORD, ConvertTo-SecureString "password"
-    (re.compile(r"(?i)(\b(?:curl|wget|https?|xh)(?:\.exe)?\b[^|;&\n]{0,500}?\s(?:-u|--user)[ =]+[\"']?[^\s:\"']+:)[^\s\"']+"),
-     r"\1<redacted>"),
-    (re.compile(r"(?i)(\b(?:mysql|mysqldump|mysqladmin|mariadb)(?:\.exe)?\b[^|;&\n]{0,300}?\s-p)(?![\s-])\S+"), r"\1<redacted>"),
-    (re.compile(r"(?i)(\bConvertTo-SecureString\s+(?:-String\s+)?)(?:\"[^\"\n]+\"|'[^'\n]+'|[^\s-]\S*)"), r"\1<redacted>"),
+    (r"(?i)\b(?:curl|wget|https?|xh)(?:\.exe)?\b[^|;&\n]{0,500}?\s(?:-u|--user)[ =]+[\"']?[^\s:\"']+:(?P<v>[^\s\"']+)", ""),
+    (r"(?i)\b(?:mysql|mysqldump|mysqladmin|mariadb)(?:\.exe)?\b[^|;&\n]{0,300}?\s-p(?P<v>(?![\s-])\S+)", ""),
+    (r"(?i)\bConvertTo-SecureString\s+(?:-String\s+)?(?P<v>\"[^\"\n]+\"|'[^'\n]+'|[^\s-]\S*)", ""),
     # --password value, --token=value, -Password value
-    (re.compile(rf"(?i)((?<![\w-])--?(?:{_NAMES}|pass|auth[_-]?token)(?:[ =]+|:))(?!<redacted){_VALUE}"), r"\1<redacted>"),
-]
+    (rf"(?i)(?<![\w-])--?(?:{_NAMES}|pass|auth[_-]?token)(?:[ =]+|:)(?P<v>{_VALUE})", ""),
+]]
 # NAME=value, NAME: value, "name": "value", $env:NAME = "value". The name is what gives the value away.
-# A count of tokens is not a token: max_tokens=100000 and tokenizer = ... are left alone.
-_KEYED = _Keyed(f"(?:{_NAMES.replace('token', 'token(?!iz)')})", r"\\?[\"']?\s*[=:]\s*",
-                r"(?:\\?\"[^\"\\\n]{6,}\\?\"|'[^'\n]{6,}'|[^\s\"'&;,<>]{6,})")
+# A count of tokens is not a token: max_tokens=100000 and tokenizer = ... are left alone by this pattern.
+_KEYED = _Keyed(f"(?:{_NAMES.replace('token', 'token(?!iz)')})", r"\\?[\"']?\s*[=:]\s*", _VALUE)
 _COUNT = re.compile(r"(?i)(?:tokens|(?:max|min|num|total|input|output|prompt|completion|cached|reasoning)[_-]?token|"
                     r"token[_-]?(?:count|limit|budget|usage|used))[A-Z0-9_]*\\?[\"']?\s*[=:]\s*\\?[\"']?\d+(?:\.\d+)?\\?[\"']?[}\])]*$")
+# A private key from its BEGIN line to the next END line, however long and however its lines are quoted (> , JSON
+# escapes, escapes of escapes). Without an END line, as far as the key's own characters go.
+_BEGIN = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+_END = re.compile(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+_KEY_BODY = re.compile(r"(?:(?:(?<=\n)|(?<=\\n))[A-Za-z-]+: [^\n\\]*|[A-Za-z0-9+/=\s>#*|]|\\+[rn])*")
+
+# What main hid, kept as main wrote it, so that a report never shows what main's reports left out: its token shapes,
+# Authorization headers, passwords in URLs and NAME=value. tests/test_floor.py holds redact() to that.
+_V010_SHAPES: list[tuple[str, re.Pattern]] = [(kind, re.compile(rx)) for kind, rx in [
+    ("Anthropic API key", r"sk-ant-[A-Za-z0-9_-]{20,}"),
+    ("OpenAI API key", r"sk-(?:proj-)?[A-Za-z0-9_-]{32,}"),
+    ("GitHub token", r"(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"),
+    ("Slack token", r"xox[abprs]-[A-Za-z0-9-]{16,}"),
+    ("AWS access key ID", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    ("GitLab token", r"glpat-[A-Za-z0-9_-]{20,}"),
+    ("Stripe secret key", r"\b[sr]k_live_[A-Za-z0-9]{20,}"),
+    ("npm token", r"\bnpm_[A-Za-z0-9]{36}\b"),
+    ("private key", r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----(?:[^-]{0,8000}-----END (?:[A-Z]+ )?PRIVATE KEY-----)?"),
+]]
+_V010_AUTH = re.compile(r"(?i)\b(authorization\s*:\s*(?:bearer|basic|token)\s+)[^\s\"']+")
+_V010_USERINFO = re.compile(r"(://)[^/\s:@]+:[^/\s@]+@")
+_V010_KEYED = _Keyed(r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)", r"\s*[=:]\s*",
+                     r"(?:\"[^\"\s]{6,}\"|'[^'\s]{6,}'|[^\s\"'&;,<>]{6,})")
 
 
 def find_secrets(text: str) -> list[tuple[str, str]]:
@@ -126,22 +154,85 @@ def find_secrets(text: str) -> list[tuple[str, str]]:
     return out
 
 
-# What is shown keeps main's patterns for these two. The boundary above keeps task-... out of BB009, but a list that
-# quietens a finding must not decide what a report prints: xsk-... is still hidden, as "<redacted>".
-_SHOWN = [(kind, re.compile(rx), dict(SECRET_SHAPES)[kind]) for kind, rx in (
-    ("Anthropic API key", r"sk-ant-[A-Za-z0-9_-]{20,}"), ("OpenAI API key", r"sk-(?:proj-)?[A-Za-z0-9_-]{32,}"))]
-
-
 def redact(text: str) -> str:
-    """Remove credential values so a report can be shared."""
-    for kind, rx, exact in _SHOWN:
-        text = rx.sub(lambda m: f"<redacted {kind}>" if exact.match(m.string, m.start()) else "<redacted>", text)
+    """Remove credential values so a report can be shared.
+
+    Every pattern is matched on the text as it stands, and the union of what they match is left out. A pattern run
+    over text another one had already changed could miss what it was written for: once the BEGIN line of a long key
+    is replaced, nothing finds its body. And main's own patterns are part of the union, so a report never shows a
+    value that main's reports hid, whatever a newer pattern decides.
+    """
+    spans = _hidden_v010(text)
     for kind, rx in SECRET_SHAPES:
-        text = rx.sub(f"<redacted {kind}>", text)
-    for rx, shown in _REDACTIONS:
-        text = rx.sub(shown, text)
-    return _KEYED.sub(lambda name, value: name + value if "<redacted" in value or _COUNT.search(name + value)
-                      else name + "<redacted>", text)
+        if kind != "private key":
+            spans.extend((m.start(), m.end(), kind) for m in rx.finditer(text))
+    spans.extend(_private_keys(text))
+    for rx, label in _REDACTIONS:
+        hidden = "v" in rx.groupindex
+        spans.extend((m.start("v") if hidden else m.start(), m.end("v") if hidden else m.end(), label)
+                     for m in rx.finditer(text))
+    for start, mid, end in _KEYED.finditer(text):
+        if not _COUNT.search(text[start:end]):
+            spans.append((mid, end, ""))
+    return _leave_out(text, spans)
+
+
+def _private_keys(text: str) -> list[tuple[int, int, str]]:
+    if "PRIVATE KEY" not in text:
+        return []
+    ends = [m.end() for m in _END.finditer(text)]
+    out: list[tuple[int, int, str]] = []
+    for m in _BEGIN.finditer(text):
+        if out and m.start() < out[-1][1]:
+            continue
+        k = bisect.bisect_left(ends, m.end())
+        out.append((m.start(), ends[k] if k < len(ends) else _KEY_BODY.match(text, m.end()).end(), "private key"))
+    return out
+
+
+def _hidden_v010(text: str) -> list[tuple[int, int, str]]:
+    """Where main's redact() would leave text out, as spans of `text`.
+
+    main ran its patterns one after the other, each over what the one before had left. Here what a pattern hides is
+    replaced by as many spaces, so the next pattern sees the text at the same places. The spans carry no name: a
+    name comes from this version's own patterns.
+    """
+    spans: list[tuple[int, int, str]] = []
+    work = text
+    for _, rx in _V010_SHAPES:
+        work = _blank(rx, work, spans, 0, 0)
+    work = _blank(_V010_AUTH, work, spans, 1, 0)
+    work = _blank(_V010_USERINFO, work, spans, 1, 1)
+    spans.extend((mid, end, "") for _, mid, end in _V010_KEYED.finditer(work) if "<redacted" not in work[mid:end])
+    return spans
+
+
+def _blank(rx: re.Pattern, work: str, spans: list, group: int, keep_last: int) -> str:
+    """Note each match of rx in `spans`, without the text of `group` and the last `keep_last` characters, and give
+    back `work` with that part of each match turned into spaces."""
+    out, last = [], 0
+    for m in rx.finditer(work):
+        a, b = m.end(group) if group else m.start(), m.end() - keep_last
+        spans.append((a, b, ""))
+        out += [work[last:a], " " * (b - a)]
+        last = b
+    return "".join(out) + work[last:] if out else work
+
+
+def _leave_out(text: str, spans: list[tuple[int, int, str]]) -> str:
+    """The text with each run of characters that a span covers replaced by <redacted> or <redacted KIND>."""
+    runs: list[list] = []
+    for a, b, label in sorted(s for s in spans if s[1] > s[0]):
+        if runs and a < runs[-1][1]:
+            runs[-1][1] = max(runs[-1][1], b)
+            runs[-1][2] = runs[-1][2] or label
+        else:
+            runs.append([a, b, label])
+    out, last = [], 0
+    for a, b, label in runs:
+        out += [text[last:a], f"<redacted {label}>" if label else "<redacted>"]
+        last = b
+    return "".join(out) + text[last:]
 
 
 def visible(text: str) -> str:
