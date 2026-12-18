@@ -264,8 +264,9 @@ def to_dict(results: list[tuple[Session, list[Finding]]], clock: Clock, show: Pa
                         **({"server": redact(e.server)} if e.server else {}), **({"subagent": True} if e.sub else {}),
                         **({"error": True} if e.error else {}), **({"note": e.note} if e.note else {}),
                         # Redact the whole text, then cut: a token that crosses a cut is not left half shown, and a
-                        # long key replaced by its label cannot pull text from past an earlier cut into view.
-                        "text": show.text(redact(e.text)[:2000])} for e in s.events if e.kind != REPLY],
+                        # long key replaced by its label cannot pull text from past an earlier cut into view. The
+                        # home folder is replaced before the cut too: cut in two, it would not be found.
+                        "text": show.text(redact(e.text))[:2000]} for e in s.events if e.kind != REPLY],
         } for s, fs in results],
     }
 

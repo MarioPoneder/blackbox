@@ -249,9 +249,22 @@ def visible(text: str) -> str:
 
 
 def clip(text: str, width: int = 110) -> str:
-    """One line, redacted, cut to width. Control characters are shown, never passed to the terminal."""
+    """One line, redacted, cut to width. Control characters are shown, never passed to the terminal.
+
+    A cut inside a path or a URL goes back to just after its last slash or backslash. A report replaces the home
+    folder by ~ after the cut, and a folder name cut in two is no longer the home folder: what is left of the user
+    name would be shown.
+    """
     text = visible(redact(" ".join(text.split())))
-    return text if len(text) <= width else text[: width - 1] + "…"
+    if len(text) <= width:
+        return text
+    cut = text[: width - 1]
+    if text[width - 1] != " ":                  # the cut falls inside a word
+        word = cut[cut.rfind(" ") + 1:]
+        end = max(word.rfind("/"), word.rfind("\\"))
+        if end >= 0:
+            cut = cut[: len(cut) - len(word) + end + 1]
+    return cut + "…"
 
 
 def parse_ts(value: object) -> datetime | None:
@@ -294,9 +307,9 @@ def duration(start: datetime | None, end: datetime | None) -> str:
 
 
 _SEP = r"[\\/]+"
-# The folder name ends here: at a separator, a space, a quote, other punctuation, a full stop that ends a sentence,
-# or the end of the text. /home/dev.bak is another folder; "saved to /home/dev." is not.
-_NAME_END = r"(?=$|[\\/\s\"'`<>|,;:)\]}*?&]|\.(?![\w-]))"
+# The folder name ends here: at a separator, a space, a quote, other punctuation, the … that marks a cut, a full stop
+# that ends a sentence, or the end of the text. /home/dev.bak is another folder; "saved to /home/dev." is not.
+_NAME_END = r"(?=$|[\\/\s\"'`<>|,;:)\]}*?&…]|\.(?![\w-]))"
 # Not the host of a URL: https://collect.example is not a folder named collect.example, file:///home/dev is one.
 _NOT_A_HOST = r"(?!(?<=:)[\\/]{2}(?![\\/]))"
 
