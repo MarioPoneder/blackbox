@@ -25,7 +25,8 @@ def discover(home: Path, environ: dict) -> list[SessionRef]:
     for path in sorted(root.glob("*/chats/session-*.json*")):
         if path.suffix in (".json", ".jsonl"):
             # The ID a session is listed under must be the one it can be asked for by.
-            refs.append(SessionRef(AGENT, _NAME.fullmatch(path.stem).group(1), [path], _mtime(path),
+            named = _NAME.fullmatch(path.stem)      # session-.json has no ID after the prefix: listed by its name
+            refs.append(SessionRef(AGENT, named.group(1) if named else path.stem, [path], _mtime(path),
                                    {"project": path.parent.parent.name, "home": home}))
     return refs
 

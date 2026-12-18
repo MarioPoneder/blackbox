@@ -223,3 +223,10 @@ def test_a_gemini_session_id_from_inside_the_file_must_match_its_name(home):
     path.write_text(json.dumps(data), encoding="utf-8")
     session, _ = load(home, "gemini")
     assert session.id == "92f625c6"
+
+
+def test_a_gemini_file_with_no_id_in_its_name_does_not_stop_the_others_being_listed(home):
+    fx.gemini_session(home)
+    fx.write(home / ".gemini" / "tmp" / "notes" / "chats" / "session-.json", "{}")
+    refs = sources.discover(home, {}, ["gemini"])
+    assert sorted(r.id for r in refs) == ["92f625c6", "session-"]
