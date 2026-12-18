@@ -107,3 +107,4 @@ class Finding:
     ts: datetime | None = None
     seq: int = 0
     count: int = 1
+    again: list[int] = field(default_factory=list)   # other events that raised the same finding (their seq)

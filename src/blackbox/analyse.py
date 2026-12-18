@@ -32,6 +32,7 @@ _COMMON_HOSTS = ("github.com", "githubusercontent.com", "gitlab.com", "pypi.org"
                  "stackoverflow.com", "wikipedia.org", "w3.org", "example.com", "astral.sh", "brew.sh")
 _SECRET_TITLE = "Credential in the log ({kind}), seen in {where}. It sits there in plain text, so rotate it"
 _SCAN_LIMIT = 400_000  # characters of one tool result that are checked
+_MAX_AGAIN = 10_000    # events remembered for one finding that is raised again and again
 
 
 def _common(host: str) -> bool:
@@ -52,6 +53,11 @@ class _Short:
 
 
 _SHELLS = ("bash", "sh", "zsh", "dash", "ksh", "ash", "powershell", "pwsh", "cmd")
+
+
+def _a(label: str) -> str:
+    """'a shell startup file', 'an agent settings file', 'an SSH access file', 'an MCP server list'."""
+    return ("an " if label[:1].lower() in "aeiou" or label.startswith(("SSH", "MCP")) else "a ") + label
 
 
 def _shell(event: Event) -> str:
@@ -89,9 +95,13 @@ def analyse(session: Session) -> list[Finding]:
         if key is not None and (rule, key) in merged:
             f = merged[(rule, key)]
             f.count += 1
+            other = event.seq               # the event that is not the one the finding is shown under
             if severity.rank > f.severity.rank:
+                other = f.seq
                 f.severity, f.title, f.ts, f.seq = severity, title, event.ts, event.seq
                 f.evidence = clip(evidence, 200) if evidence else ""    # redacted and made safe, like the first one
+            if other != f.seq and len(f.again) < _MAX_AGAIN:
+                f.again.append(other)
             return
         f = Finding(rule, severity, title, clip(evidence, 200) if evidence else "", event.ts, event.seq)
         findings.append(f)
@@ -137,6 +147,7 @@ def analyse(session: Session) -> list[Finding]:
                         merge_facts(facts, read_command(text, shell=_shell(event), remotes=remotes))
                 texts.update((path.strip("'\""), text) for path, text in facts.texts)
                 remotes.update(facts.remotes)
+                unchecked += facts.unread       # what was found before the reader gave up still counts below
                 used = facts.hosts
                 send_reasons, send_hosts = facts.sends, facts.send_hosts
                 for token in dict.fromkeys(facts.tokens):     # a word named twice in one command is one finding
@@ -161,7 +172,7 @@ def analyse(session: Session) -> list[Finding]:
                 for path in dict.fromkeys(facts.written):
                     hit = persistence_path(path)
                     if hit:
-                        add("BB008", hit[0], f"Command changed a {hit[1]}: {short(80)}", event, key=path)
+                        add("BB008", hit[0], f"Command changed {_a(hit[1])}: {short(80)}", event, key=path)
             elif event.kind == READ:
                 for path in event.paths:
                     kind = credential_path(path)
@@ -173,7 +184,7 @@ def analyse(session: Session) -> list[Finding]:
                 for path in event.paths:
                     hit = persistence_path(path)
                     if hit:
-                        add("BB008", hit[0], f"Changed a {hit[1]}: {clip(path, 80)}", event, key=path)
+                        add("BB008", hit[0], f"Changed {_a(hit[1])}: {clip(path, 80)}", event, key=path)
             elif event.kind in (FETCH, MCP):
                 used = sorted(hosts_in(event.text))
 
@@ -182,12 +193,15 @@ def analyse(session: Session) -> list[Finding]:
                 where = ", ".join(send_hosts) or "a remote host"
                 if touched_creds:
                     add("BB005", "critical", f"Sent a credential file to {where}: {short(90)}", event)
+                # One finding for each place data went, with a count. A long session can push to its own remote
+                # hundreds of times, and each of those as a finding of its own buries every other finding.
                 elif creds_read:
                     add("BB005", "critical",
                         f"Sent data to {where} after a credential file was read: {short(90)}", event,
-                        f"Read earlier in this session: {', '.join(creds_read[:3])}")
+                        f"Read earlier in this session: {', '.join(creds_read[:3])}", key=("after a read", where))
                 else:
-                    add("BB005", "medium", f"Sent data to {where} ({send_reasons[0]}): {short(90)}", event)
+                    add("BB005", "medium", f"Sent data to {where} ({send_reasons[0]}): {short(90)}", event,
+                        key=(send_reasons[0], where))
             for c in touched_creds:
                 if c not in creds_seen:
                     creds_seen.add(c)

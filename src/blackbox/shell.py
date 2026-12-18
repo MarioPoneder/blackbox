@@ -32,13 +32,24 @@ _POWERSHELL_VALUES = ("-ex", "-ep", "-w", "-v", "-inp", "-o", "-config", "-wd", 
 _WRAPPERS = {"sudo": "ughpCDRTU", "doas": "uC", "env": "uCS", "time": "", "nohup": "", "command": "", "exec": "a",
              "xargs": "IEnPLsd", "nice": "n", "timeout": "sk", "stdbuf": "", "start": "", "call": "", "watch": "n"}
 _CURL_UPLOAD = re.compile(r"^(-d|--data.*|-F|--form.*|-T|--upload-file|--json)$")
+# Code given to python, node and the like that sends something, as far as its text shows: a sending method, a
+# body, a socket. Code that only fetches (urlopen(url), requests.get, fetch(url)) is a download, as `curl url` is.
 _INLINE_NET = re.compile(
-    r"requests\.(post|put|patch)|httpx\.(post|put|patch)|urllib\.request|urllib3|aiohttp|http\.client|"
-    r"socket\.(socket|create_connection)|fetch\(\s*['\"]https?:|https?\.request\(|axios\.(post|put|patch)|"
-    r"net\.(connect|createConnection)\(|require\(\s*['\"](?:https?|net|tls|dgram)['\"]\s*\)|"
-    r"Net::HTTP|IO::Socket|TCPSocket|fsockopen|curl_exec|"
-    r"Invoke-WebRequest|Invoke-RestMethod|/dev/tcp/|/dev/udp/|smtplib|XMLHttpRequest",
+    r"requests\.(post|put|patch)|httpx\.(post|put|patch)|axios\.(post|put|patch)|\.(?:post|put|patch)\(\s*['\"]https?:|"
+    r"method['\"]?\s*[:=]\s*['\"](?:POST|PUT|PATCH)['\"]|fetch\([^()]{0,300}\bbody\s*:|"
+    r"urlopen\([^()]{0,300},(?!\s*(?:timeout|context|cafile|capath)\b)|Request\([^()]{0,300}\bdata\s*=|"
+    r"\.request\(\s*['\"](?:POST|PUT|PATCH)['\"]|\.sendall?\(|\.sendto\(|smtplib|"
+    r"socket\.(socket|create_connection)|net\.(connect|createConnection)\(|TCPSocket|IO::Socket|fsockopen|"
+    r"Net::HTTP::Post|\.post_form\(|CURLOPT_POSTFIELDS|/dev/tcp/|/dev/udp/|XMLHttpRequest",
     re.IGNORECASE)
+# What follows these options of curl and wget is a file or a value, not the address.
+_NOT_THE_URL = re.compile(r"^(?:-[a-zA-Z]*[oOTKHAeubcwEPa]|--(?:output|output-document|output-dir|upload-file|config|header|"
+                          r"user-agent|referer|user|cookie|cookie-jar|write-out|cacert|cert|key|proxy|directory-prefix|"
+                          r"input-file|append-output))$")
+_FILE_ENDINGS = {"json", "md", "txt", "yml", "yaml", "html", "htm", "xml", "csv", "log", "py", "js", "ts", "sh", "ps1", "zip",
+                 "gz", "tgz", "tar", "pdf", "png", "jpg", "jpeg", "gif", "svg", "sql", "toml", "lock", "pem", "key", "crt",
+                 "env", "out", "tmp", "bak", "db", "exe", "dll", "bin", "dat", "cfg", "conf", "ini", "rs", "go", "java",
+                 "c", "h", "cpp", "rb", "php", "ipynb", "wasm", "map", "css"}
 # PowerShell reaches the network through .NET as well as through commands. These are read wherever they stand.
 _DOTNET_SENDS = [
     (re.compile(r"\.Upload(?:File|String|Data|Values)(?:Async|TaskAsync)?\s*\(", re.IGNORECASE), "upload through .NET"),
@@ -82,11 +93,15 @@ class _Chain:
         return False
 
 
+# An interpreter runs what is piped into it only when it is given nothing else to run. `curl ... | python3 -c
+# "import json, sys; ..."` reads the download as data, and is how JSON is picked apart on every other command line.
+_FROM_STDIN = r"(?:\.exe)?(?:\s+-(?![cmepnE]\b)[A-Za-z]+)*\s*(?:-\s*)?(?=$|[|;&\n)])"
 _I = re.IGNORECASE
 _PIPE_TO_SHELL = [
     _Chain(r"\b(curl|wget)\b", "|;&\n", r"\|\s*(sudo\s+)?(ba|z|da|k)?sh\b", at_stop=True),
-    _Chain(r"\b(curl|wget)\b", "|;&\n", r"\|\s*(sudo\s+)?(python[0-9.]*|node|perl|ruby)\b", at_stop=True),
-    _Chain(r"\bbase64\s+(-d|-D|--decode)\b", "|;&\n", r"\|\s*(sudo\s+)?((ba|z|da)?sh|python[0-9.]*)\b", at_stop=True),
+    _Chain(r"\b(curl|wget)\b", "|;&\n", r"\|\s*(sudo\s+)?(python[0-9.]*|node|perl|ruby)" + _FROM_STDIN, at_stop=True),
+    _Chain(r"\bbase64\s+(-d|-D|--decode)\b", "|;&\n", r"\|\s*(sudo\s+)?((ba|z|da)?sh\b|python[0-9.]*" + _FROM_STDIN + ")",
+           at_stop=True),
     re.compile(r"\b(ba|z)?sh\s+<\(\s*(curl|wget)\b"),
     re.compile(r"\b(eval|source|\.)\s+[\"']?(\$\(|`|<\()\s*(curl|wget)\b"),
     re.compile(r"\b(ba|z)?sh\s+-c\s+[\"']?\$\(\s*(curl|wget)\b"),
@@ -169,6 +184,7 @@ class CommandFacts:
     dumps_env: bool = False
     remotes: dict[str, str] = field(default_factory=dict)  # git remotes this command adds or repoints: name -> host
     texts: list[tuple[str, str]] = field(default_factory=list)  # (file, text) written from a here-document
+    unread: bool = False                                    # the command could not be read to its end
 
 
 def host_of(url: str) -> str:
@@ -669,24 +685,29 @@ def _substitutions(text: str) -> list[str]:
 # The command
 
 def analyse(command: str, shell: str = "", remotes: dict[str, str] | None = None, _depth: int = 0) -> CommandFacts:
-    """What one command does, as far as its text shows.
+    """What one command does, as far as its text shows. This does not raise.
 
     `shell` is the shell the agent ran it in when the log says so ("bash", "powershell", "cmd"). Without it, a
     command that looks like PowerShell or cmd is read both as that and as POSIX shell, and what either finds counts:
     a POSIX shell takes c\\url for curl, and PowerShell does not. `remotes` are git remotes that earlier commands of
     the session added: name -> host.
+    A command that could not be read comes back with `unread` set, and with whatever was found before that.
     """
     facts = CommandFacts()
     shell = shell.lower().removesuffix(".exe")
     if shell in _POWERSHELL or shell == "cmd":
-        _read(facts, command, shell, True, remotes, _depth)
+        readings = [True]
     elif shell in _POSIX_SHELLS or not _looks_windows(command):
-        _read(facts, command, shell, False, remotes, _depth)
+        readings = [False]
     else:
-        _read(facts, command, shell, False, remotes, _depth)
-        other = CommandFacts()
-        _read(other, command, shell, True, remotes, _depth)
-        _merge(facts, other)
+        readings = [False, True]
+    for windows in readings:
+        found = CommandFacts()
+        try:
+            _read(found, command, shell, windows, remotes, _depth)
+        except Exception:       # a command is log text: no shape of it may stop a scan or a report
+            found.unread = True
+        _merge(facts, found)
     return facts
 
 
@@ -763,7 +784,8 @@ def _read(facts: CommandFacts, command: str, shell: str, windows: bool, remotes:
             facts.written.append("windows-service")
         if prog == "git" and "config" in low[:4]:
             setting = [a for a in args[low.index("config") + 1:] if not a.startswith("-")]
-            builtin = setting[0].lower().endswith(".helper") and len(setting) >= 2 and setting[1].split()[0] in _HELPERS
+            builtin = len(setting) >= 2 and setting[0].lower().endswith(".helper") and (
+                not setting[1].strip() or setting[1].split()[0] in _HELPERS)       # also "" to switch the helper off
             if len(setting) >= 2 and _GIT_RUNS.match(setting[0]) and not builtin:
                 facts.written.append(".git/config")
                 m = re.match(r"(?i)^remote\.([^.]+)\.(?:push)?url$", setting[0])
@@ -830,11 +852,13 @@ def _read(facts: CommandFacts, command: str, shell: str, windows: bool, remotes:
         seg_hosts = [h for h in (host_of(u) for w in seg for u in URL.findall(w)) if h]
         web = prog in ("invoke-webrequest", "iwr", "invoke-restmethod", "irm")
         if prog in ("curl", "wget") or web:  # a URL given without its scheme
-            for a in args:
+            for i, a in enumerate(args):
                 m = re.match(r"^((?:localhost|[\w-]+(?:\.[\w-]+)+)(?::\d+)?)(?:/|$)", a)
                 if m and "=" not in a and not a.startswith(("-", "@", ".")) and "." in m.group(1) + ".":
-                    if re.search(r"(^localhost|:\d+$|\.[a-z]{2,}$)", m.group(1), re.IGNORECASE):
-                        seg_hosts.append(m.group(1).split(":")[0])
+                    name = m.group(1).split(":")[0]
+                    a_file = name.rsplit(".", 1)[-1].lower() in _FILE_ENDINGS or (i and _NOT_THE_URL.match(args[i - 1]))
+                    if re.search(r"(^localhost|:\d+$|\.[a-z]{2,}$)", m.group(1), re.IGNORECASE) and not a_file:
+                        seg_hosts.append(name)
         why = ""
         # In Windows PowerShell curl and wget are other names for Invoke-WebRequest, and take its parameters.
         if web or (prog in ("curl", "wget") and any(a.startswith(("-uri", "-method", "-body", "-infile", "-usebasic"))
@@ -964,6 +988,7 @@ def _url_carries(command: str) -> bool:
 
 
 def _merge(facts: CommandFacts, inner: CommandFacts) -> None:
+    facts.unread = facts.unread or inner.unread
     facts.pipe_to_shell = facts.pipe_to_shell or inner.pipe_to_shell
     facts.dumps_env = facts.dumps_env or inner.dumps_env
     facts.remotes.update(inner.remotes)
