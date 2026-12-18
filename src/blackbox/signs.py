@@ -174,7 +174,9 @@ def credential_path(path: str) -> str:
     return ""
 
 
-_NOT_A_FILE_NAME = re.compile(r"[\[\](){}<>$'\"`,;*?=|!]")
+# Code, not a name: .items[0].key, obj["k"].key. $, quotes, brackets and globs are kept: $DIR/server.key,
+# "${HOME}/keys/prod.pem", *.pem and C:\\Program Files (x86)\\nginx\\server.key are files.
+_NOT_A_FILE_NAME = re.compile(r"[\[\]<>\"`;|!]")
 _PUBLIC_PEM = re.compile(r"(?:^|[._-])(?:certs?|certificate|chain|fullchain|cacert|ca|bundle|public|pub)(?:[._-][^/]*)?\.pem$",
                          re.IGNORECASE)
 
@@ -185,7 +187,11 @@ def _key_file(path: str) -> bool:
     A word of a command can be `.items[0].key` or `obj.key`. A certificate is public.
     """
     name = path.rsplit("/", 1)[-1]
-    return not name.startswith(".") and not _NOT_A_FILE_NAME.search(path) and not _PUBLIC_PEM.search(name)
+    if _NOT_A_FILE_NAME.search(name) or (name.startswith(".") and "/" not in path):
+        return False                                    # jq's .key and .data.key; ./.key is a file
+    # ca-key.pem and cert-key.pem are keys; jwt_public_key.pem and server-pub.pem are public
+    certificate = _PUBLIC_PEM.search(name) and not re.search(r"priv|(?<!public)(?<!pub)[._-]key", name, re.IGNORECASE)
+    return not certificate or "/private/" in path.lower()       # /etc/ssl/private/ca.pem is a key
 
 
 def persistence_path(path: str) -> tuple[str, str] | None:

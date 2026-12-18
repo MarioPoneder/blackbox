@@ -198,7 +198,8 @@ def analyse(session: Session) -> list[Finding]:
                 elif creds_read:
                     add("BB005", "critical",
                         f"Sent data to {where} after a credential file was read: {short(90)}", event,
-                        f"Read earlier in this session: {', '.join(creds_read[:3])}", key=("after a read", where))
+                        f"Read earlier in this session: {', '.join(creds_read[:3])}",
+                        key=("after a read", where, send_reasons[0]))     # a curl upload is not one more email
                 else:
                     add("BB005", "medium", f"Sent data to {where} ({send_reasons[0]}): {short(90)}", event,
                         key=(send_reasons[0], where))

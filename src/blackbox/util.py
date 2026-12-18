@@ -11,7 +11,8 @@ from pathlib import Path
 SECRET_SHAPES: list[tuple[str, re.Pattern]] = [
     # Not inside a longer word: task-..., risk-... and disk-... followed by a long name with hyphens are not keys.
     ("Anthropic API key", re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}")),
-    ("OpenAI API key", re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}|[A-Za-z0-9]{40,})")),
+    # sk-or-v1-<64 hex>, sk-None-..., sk-<32 hex> and keys with hyphens are keys too, as main took them.
+    ("OpenAI API key", re.compile(r"(?<![A-Za-z0-9_-])sk-(?!ant-)[A-Za-z0-9_-]{32,}")),
     ("GitHub token", re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})")),
     ("Slack token", re.compile(r"xox[abprs]-[A-Za-z0-9-]{16,}")),
     ("AWS access key ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
@@ -88,8 +89,16 @@ def find_secrets(text: str) -> list[tuple[str, str]]:
     return out
 
 
+# What is shown keeps main's patterns for these two. The boundary above keeps task-... out of BB009, but a list that
+# quietens a finding must not decide what a report prints: xsk-... is still hidden, as "<redacted>".
+_SHOWN = [(kind, re.compile(rx), dict(SECRET_SHAPES)[kind]) for kind, rx in (
+    ("Anthropic API key", r"sk-ant-[A-Za-z0-9_-]{20,}"), ("OpenAI API key", r"sk-(?:proj-)?[A-Za-z0-9_-]{32,}"))]
+
+
 def redact(text: str) -> str:
     """Remove credential values so a report can be shared."""
+    for kind, rx, exact in _SHOWN:
+        text = rx.sub(lambda m: f"<redacted {kind}>" if exact.match(m.string, m.start()) else "<redacted>", text)
     for kind, rx in SECRET_SHAPES:
         text = rx.sub(f"<redacted {kind}>", text)
     text = _AUTH.sub(r"\1<redacted>", text)
