@@ -160,7 +160,7 @@ class PathDisplay:
 
     def __call__(self, p: Path | str) -> str:
         """One path. Under home it is shown the same way on every system: ~/code/shop."""
-        s = visible(str(p))
+        s = visible(redact(str(p)))       # a folder can be named after a token as well as anything else
         m = self._rx.match(s) if self._rx else None
         return "~" + s[m.end():].replace("\\", "/") if m else s
 
