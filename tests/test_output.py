@@ -246,3 +246,15 @@ def test_a_token_is_not_printed_from_a_folder_a_host_or_a_name(home, capsys):
     fx.write(home / ".gemini" / "tmp" / "notes" / "chats" / "session-2026-12-06T08-00-92f625c6.json", json.dumps(data))
     for name, text in all_outputs(capsys, home, "3f2a").items():
         assert TOKEN2[4:20] not in text, name
+
+
+def test_a_long_key_replaced_by_its_label_pulls_no_cut_token_into_the_json(home, capsys):
+    """The JSON shows the first 2,000 characters of an event. They were taken from the first 20,000, redacted: a long
+    value at the start then shrank to its label, and a token cut at 20,000 came into view without the shape that hides
+    it."""
+    key = "sk-" + "A" * 19_000                     # one long value of a known shape, replaced by a short label
+    command = "echo " + key + " " * (19_975 - len("echo ") - len(key)) + TOKEN2      # the token crosses 20,000
+    t = fx.Claude(str(home / "p")).prompt("go").tool("Bash", {"command": command}, "x")
+    fx.jsonl(home / ".claude" / "projects" / "-p" / f"{fx.SID}.jsonl", t.rows)
+    text = run(capsys, "scan", "--home", str(home), "--since", "all", "--format", "json")
+    assert TOKEN2[:20] not in text and TOKEN2[4:20] not in text
