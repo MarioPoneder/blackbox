@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,8 +14,8 @@ from . import __version__, sources
 from .analyse import analyse
 from .collect import collect
 from .model import Session, SessionRef, Severity
-from .report import Clock, render_list, render_markdown, render_text, render_timeline, to_dict
-from .util import PathDisplay, parse_since
+from .report import Clock, not_read, render_list, render_markdown, render_text, render_timeline, to_dict
+from .util import PathDisplay, is_under, parse_since
 
 
 def _filters(p: argparse.ArgumentParser, sessions: str = "*") -> None:
@@ -23,25 +24,36 @@ def _filters(p: argparse.ArgumentParser, sessions: str = "*") -> None:
                        help="session ID (or its first characters) or the path of a log file")
     p.add_argument("--since", default="7d", help="how far back to look: 36h, 7d, 2w, a date, or 'all' (default: 7d)")
     p.add_argument("--agent", action="append", choices=sorted(sources.READERS), help="only this agent (repeatable)")
-    p.add_argument("--project", type=Path, help="only sessions started in this folder")
+    p.add_argument("--project", help="only sessions started in this folder or below it")
     p.add_argument("--home", type=Path, help="home folder to read (default: yours). Works on an unpacked `collect` archive")
     p.add_argument("--utc", action="store_true", help="show times in UTC instead of local time")
 
 
-def _select(args) -> tuple[list[SessionRef], Path, str, float]:
+def _named(ref: SessionRef, start: str) -> bool:
+    """True when a session's ID, or another name its reader knows it by, starts with what was asked for."""
+    return any(isinstance(name, str) and name.startswith(start) for name in (ref.id, *ref.extra.get("names", ())))
+
+
+def _stop(message: str) -> SystemExit:
+    """Exit status 2: blackbox could not do what was asked. Status 1 is kept for findings under --fail-on."""
+    print(f"blackbox: {message}", file=sys.stderr)
+    return SystemExit(2)
+
+
+def _select(args) -> tuple[list[SessionRef], Path, str, float, list[str]]:
     home = (args.home or Path.home()).expanduser().resolve()
     wanted = list(getattr(args, "sessions", None) or [])
     paths = [Path(w).expanduser() for w in wanted if Path(w).expanduser().is_file()]
     ids = [w for w in wanted if not Path(w).expanduser().is_file()]
     refs = [sources.from_file(p.resolve()) for p in paths]
-    scope, cutoff = "named", 0.0
+    scope, cutoff, problems = "named", 0.0, []
     if ids or not wanted:
-        found = sources.discover(home, dict(os.environ) if not args.home else {}, args.agent)
+        found, problems = sources.discover_all(home, dict(os.environ) if not args.home else {}, args.agent)
         if ids:
-            matched = [r for r in found if any(r.id.startswith(i) for i in ids)]
-            missing = [i for i in ids if not any(r.id.startswith(i) for r in found)]
+            matched = [r for r in found if any(_named(r, i) for i in ids)]
+            missing = [i for i in ids if not any(_named(r, i) for r in found)]
             if missing:
-                raise SystemExit(f"blackbox: no session starts with {', '.join(missing)}. `blackbox list --since all` shows them.")
+                raise _stop(f"no session starts with {', '.join(missing)}. `blackbox list --since all` shows them.")
             refs += matched
         elif args.since == "all":
             refs, scope = found, "in total"
@@ -49,27 +61,39 @@ def _select(args) -> tuple[list[SessionRef], Path, str, float]:
             try:
                 since = parse_since(args.since, datetime.now(timezone.utc))
             except ValueError as exc:
-                raise SystemExit(f"blackbox: {exc}")
+                raise _stop(str(exc))
             cutoff = since.timestamp()
             refs = [r for r in found if r.mtime >= cutoff]
             scope = f"since {since.astimezone(timezone.utc if args.utc else None).strftime('%Y-%m-%d %H:%M')}"
-    return refs, home, scope, cutoff
+    return refs, home, scope, cutoff, problems
 
 
-def _parse_all(refs: list[SessionRef], project: Path | None, cutoff: float = 0.0) -> list[Session]:
-    out = []
-    root = str(project.expanduser().resolve()) if project else ""
+def _project_root(value: str | None) -> str:
+    if not value:
+        return ""
+    # Logs copied from a Windows machine name Windows folders. Elsewhere such a path cannot be resolved, so take it as given.
+    if os.name != "nt" and re.match(r"^(?:[A-Za-z]:[\\/]|\\\\)", value):
+        return value
+    return str(Path(value).expanduser().resolve())
+
+
+def _parse_all(refs: list[SessionRef], project: str | None, cutoff: float = 0.0) -> tuple[list[Session], list[Session]]:
+    """(sessions that were read, sessions of which nothing could be read)."""
+    out, unread = [], []
+    root = _project_root(project)
     for ref in refs:
-        session = sources.parse(ref)
+        session = sources.read(ref)
         if not session.events:
+            if session.problems or session.skipped_lines:
+                unread.append(session)      # not an empty session: one blackbox could not read
             continue
         # Every chat in a Cursor database shares the database's file time, so check the chat's own time.
         if cutoff and ref.extra.get("db") and session.end and session.end.timestamp() < cutoff:
             continue
-        if root and not (session.cwd == root or session.cwd.startswith(root + "/")):
+        if root and not is_under(session.cwd, root):
             continue
         out.append(session)
-    return sorted(out, key=lambda s: s.start.timestamp() if s.start else 0, reverse=True)
+    return sorted(out, key=lambda s: s.start.timestamp() if s.start else 0, reverse=True), unread
 
 
 def _safe_streams() -> None:
@@ -108,7 +132,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="text: short summary (default); md: full report; json: everything")
     p.add_argument("-o", "--output", type=Path, help="write the report to a file")
     p.add_argument("--fail-on", choices=[s.value for s in Severity],
-                   help="exit with status 1 if any finding is at or above this severity")
+                   help="exit with status 1 if any finding is at or above this severity, and with status 2 if "
+                        "any line of a log could not be read")
 
     p = sub.add_parser("list", help="list the sessions found")
     _filters(p, sessions="")
@@ -122,12 +147,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-o", "--output", type=Path, required=True, help="archive to create, such as evidence.zip")
 
     args = parser.parse_args(argv)
-    refs, home, scope, cutoff = _select(args)
+    refs, home, scope, cutoff, problems = _select(args)
     show, clock = PathDisplay(home), Clock(args.utc)
 
     if args.command == "collect":
         if args.output.exists():
-            raise SystemExit(f"blackbox: {args.output} already exists. Choose a new name so evidence is never overwritten.")
+            raise _stop(f"{args.output} already exists. Choose a new name so evidence is never overwritten.")
         manifest = collect(refs, home, args.output)
         print(f"Wrote {args.output}: {len(manifest['files'])} files, sha256 {manifest['archive_sha256']}")
         if manifest["skipped"]:
@@ -136,34 +161,49 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 0
 
-    sessions = _parse_all(refs, args.project, cutoff)
+    sessions, unread = _parse_all(refs, args.project, cutoff)
     if args.command == "list":
         sys.stdout.write(render_list(sessions, clock, show))
-        return 0
+        return _status(not_read(sessions, unread, problems, show), [*sessions, *unread], problems)
     if args.command == "timeline":
         for session in sessions:
             sys.stdout.write(render_timeline(session, analyse(session), clock, show, args.verbose))
-        return 0
+        return _status(not_read(sessions, unread, problems, show), [*sessions, *unread], problems)
 
     results = [(s, analyse(s)) for s in sessions]
     results.sort(key=lambda r: max((f.severity.rank for f in r[1]), default=-1), reverse=True)
+    gaps = not_read(sessions, unread, problems, show)
     if args.format == "json":
         # ASCII only: json.dumps writes every other character as an escape, so the file is valid whatever a log holds.
-        text = json.dumps(to_dict(results, clock, show), indent=2) + "\n"
+        text = json.dumps(to_dict(results, clock, show, gaps), indent=2) + "\n"
     elif args.format == "md" or args.verbose:
-        text = render_markdown(results, clock, show, scope)
+        text = render_markdown(results, clock, show, scope, gaps)
     else:
-        text = render_text(results, clock, show, scope)
+        text = render_text(results, clock, show, scope, gaps)
     if args.output:
         args.output.write_text(text, encoding="utf-8", errors="backslashreplace")
         print(f"Wrote {args.output} ({sum(len(fs) for _, fs in results)} findings)", file=sys.stderr)
     else:
         sys.stdout.write(text)
+    status = _status(gaps if args.output else [], [*sessions, *unread], problems, strict=bool(args.fail_on))
+    if status:
+        return status
     if args.fail_on:
         threshold = Severity(args.fail_on).rank
         if any(f.severity.rank >= threshold for _, fs in results for f in fs):
             return 1
     return 0
+
+
+def _status(gaps: list[str], sessions: list[Session], problems: list[str], strict: bool = False) -> int:
+    """2 when a log, or an agent's folder, could not be read, so that a run which missed something never passes
+    for a clean one. With `strict`, a single line that could not be read is enough. `gaps` are said on stderr,
+    for the commands whose output does not already carry them.
+    """
+    if gaps:
+        print("blackbox: not everything could be read.", *(f"  {line}" for line in gaps), sep="\n", file=sys.stderr)
+    whole = bool(problems) or any(s.problems or not s.events for s in sessions)
+    return 2 if whole or (strict and any(s.skipped_lines or s.cut_results for s in sessions)) else 0
 
 
 if __name__ == "__main__":

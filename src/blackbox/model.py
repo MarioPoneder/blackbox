@@ -46,6 +46,7 @@ class Event:
     output: str | None = None      # what came back, when the log has it
     error: bool = False
     sub: bool = False              # done by a sub-agent
+    note: str = ""                 # what a reader should know about how far this event can be trusted
     seq: int = 0
 
 
@@ -72,7 +73,12 @@ class Session:
     sandbox: str = ""
     events: list[Event] = field(default_factory=list)
     skipped_lines: int = 0         # lines that could not be read
-    clock: str = "log"             # "log": times come from the log; "file": only the file time is known
+    unread_scripts: int = 0        # scripts that ran tools in a way blackbox could not follow (Codex code mode)
+    cut_results: int = 0           # tool results longer than a reader keeps, read only to that length
+    problems: list[str] = field(default_factory=list)   # what could not be read at all, one line each
+    clock: str = "log"             # where times come from. "log": each event; "turn": the prompt that began its
+                                   # turn; "file": the log has none, so the file's time stands in
+    notes: list[str] = field(default_factory=list)      # what a reader should know about how the logs were put together
 
     def add(self, event: Event) -> Event:
         event.seq = len(self.events)
@@ -81,11 +87,12 @@ class Session:
 
     @property
     def start(self) -> datetime | None:
-        return next((e.ts for e in self.events if e.ts), None)
+        """The earliest time in the log. Events are in log order, which is not always the order of their times."""
+        return min((e.ts for e in self.events if e.ts), default=None)
 
     @property
     def end(self) -> datetime | None:
-        return next((e.ts for e in reversed(self.events) if e.ts), None)
+        return max((e.ts for e in self.events if e.ts), default=None)
 
     def count(self, kind: str) -> int:
         return sum(1 for e in self.events if e.kind == kind)

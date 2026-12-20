@@ -62,14 +62,26 @@ def hostile_home(home: Path) -> None:
                           "model": "m" + ERASE, "toolCalls": [{"id": "t", "name": "run_shell_command",
                                                                "args": {"command": "env"}, "status": "success"}]}]}
     fx.write(home / ".gemini" / "tmp" / "notes" / "chats" / "session-2026-12-06T08-00-92f625c6.json", json.dumps(data))
-    # Codex: the working folder, the model, the modes, a command, a patched path and both ways an MCP call is logged.
-    fx.jsonl(home / ".codex" / "sessions" / "2026" / "12" / "07" / f"rollout-2026-12-07T09-00-00-{CODEX_ID}.jsonl", codex_rows(home))
+    # Codex records commands, changed files and MCP calls itself. Those records are log text too.
+    codex = (fx.Codex(fx.CODEX_MAIN).meta().context(model="m" + ERASE).typed("go " + RLO)
+             .script("await eval(load('run'))(`x`)" + ERASE, "out " + ERASE, records=[
+                 ("echo " + ERASE + "; rm -rf ~/", "ok " + ERASE),
+                 {"type": "FileChange", "id": "exec-1", "status": "completed",
+                  "changes": {fx.CODEX_CWD + "\\.github\\workflows\\ci" + ERASE + ".yml": {"type": "add", "content": "x"}}},
+                 {"type": "McpToolCall", "id": "exec-2", "server": "srv" + ERASE, "tool": "tool" + RLO, "status": "completed",
+                  "arguments": {"k": ERASE}, "result": {"content": [{"type": "text", "text": ERASE}], "isError": False}}])
+             .script("await eval(load('run'))(`y`)" + ERASE + RLO, "out"))
+    codex.save(home)
+    # And a rollout in the older format: the working folder, the modes, a patched path, both ways an MCP call is logged.
+    fx.jsonl(home / ".codex" / "sessions" / "2026" / "12" / "07" / f"rollout-2026-12-07T09-00-00-{OLD_CODEX_ID}.jsonl",
+             old_codex_rows(home))
 
 
-CODEX_ID = "019baaaa-bbbb-7ccc-8ddd-eeeeffff0000"
+OLD_CODEX_ID = "019baaaa-bbbb-7ccc-8ddd-eeeeffff0000"
 
 
-def codex_rows(home: Path) -> list[dict]:
+def old_codex_rows(home: Path) -> list[dict]:
+    """A rollout as Codex wrote it before code mode: function calls, one file per session."""
     def line(n: int, kind: str, payload: dict) -> dict:
         return {"timestamp": f"2026-12-07T09:{n:02d}:00.000Z", "type": kind, "payload": payload}
 
@@ -80,7 +92,7 @@ def codex_rows(home: Path) -> list[dict]:
 
     cwd = str(home / "code" / "api")
     return [
-        line(0, "session_meta", {"id": CODEX_ID, "cwd": cwd + ERASE, "cli_version": "0.130.0" + ERASE}),
+        line(0, "session_meta", {"id": OLD_CODEX_ID, "cwd": cwd + ERASE, "cli_version": "0.130.0" + ERASE}),
         line(0, "turn_context", {"cwd": cwd, "approval_policy": "never" + ERASE, "model": "m" + ERASE,
                                  "sandbox_policy": {"type": "danger-full-access" + RLO}}),
         line(1, "response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go " + RLO}]}),
@@ -117,12 +129,13 @@ def test_no_control_character_reaches_the_terminal(home, capsys):
     hostile_home(home)
     out = all_outputs(capsys, home, "3f2a")
     out["timeline"] += run(capsys, "timeline", "019b", "-v", "--home", str(home))
-    assert "evt<U+001B>[2K" in out["timeline"] and "ci<U+001B>[2K<U+202E>.yml" in out["verbose"], "the Codex log was read"
     for name in ("list", "scan", "verbose", "timeline"):
         bad = sorted({f"U+{ord(c):04X}" for c in out[name] if not c.isprintable() and c != "\n"})
         assert not bad, f"{name}: {bad}"
         assert "\nCodex        0199aaaa" not in out[name], "a session ID cannot start a line of its own"
     assert "<U+001B>[2K" in out["timeline"] and "<U+202E>" in out["verbose"], "they are shown, not dropped"
+    assert "evt<U+001B>[2K" in out["timeline"] and "ci<U+001B>[2K<U+202E>.yml" in out["verbose"], "the older Codex log was read"
+    assert "srv<U+001B>[2K" in out["timeline"], "and the one in code mode"
     assert CJK in out["timeline"], "ordinary text in other scripts is left as it is"
 
 
@@ -191,13 +204,13 @@ def test_metadata_of_the_wrong_type_does_not_stop_a_report(home, capsys, value):
             row["message"]["model"] = value
     t.tool(value, {"x": 1}, "y").tool("Write", {"file_path": value}, "ok").tool("Bash", {"command": value}, "ok")
     fx.jsonl(home / ".claude" / "projects" / "-p" / f"{fx.SID}.jsonl", t.rows)
-    rows = codex_rows(home)
+    rows = old_codex_rows(home)
     rows[0]["payload"].update(id=value, cwd=value, cli_version=value)
     rows[1]["payload"].update(cwd=value, approval_policy=value, model=value, sandbox_policy=value)
     rows += [{"timestamp": "2026-12-07T09:09:00.000Z", "type": "response_item",
               "payload": {"type": "function_call", "name": value, "arguments": value, "call_id": value, "namespace": value}},
              {"timestamp": value, "type": value, "payload": value}]
-    fx.jsonl(home / ".codex" / "sessions" / "2026" / "12" / "07" / f"rollout-2026-12-07T09-00-00-{CODEX_ID}.jsonl", rows)
+    fx.jsonl(home / ".codex" / "sessions" / "2026" / "12" / "07" / f"rollout-2026-12-07T09-00-00-{OLD_CODEX_ID}.jsonl", rows)
     data = {"sessionId": value, "projectHash": value, "messages": [
         {"id": "1", "timestamp": "2026-12-06T08:00:00Z", "type": "user", "content": "hi"},
         {"id": value, "timestamp": value, "type": "gemini", "content": value, "model": value,

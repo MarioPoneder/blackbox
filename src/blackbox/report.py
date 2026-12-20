@@ -8,9 +8,10 @@ from datetime import datetime, timezone
 
 from . import __version__
 from .analyse import RULES
-from .model import COMMAND, FETCH, MCP, PROMPT, READ, REPLY, SEARCH, SUBAGENT, WRITE, Finding, Session
+from .model import COMMAND, FETCH, MCP, PROMPT, READ, REPLY, SEARCH, SUBAGENT, TOOL, WRITE, Finding, Session
 from .shell import analyse as read_command
 from .shell import hosts_in, is_local
+from .sources.common import MAX_RESULT
 from .util import PathDisplay, clip, duration, redact, visible
 
 
@@ -26,6 +27,11 @@ class Clock:
 
     def time(self, ts: datetime | None, seconds: bool = False) -> str:
         return self._local(ts).strftime("%H:%M:%S" if seconds else "%H:%M") if ts else "--:--"
+
+    def until(self, start: datetime | None, end: datetime | None) -> str:
+        """The end of a span. A session can be picked up again days later, and then the day matters."""
+        same_day = start and end and self._local(start).date() == self._local(end).date()
+        return self.time(end) if same_day or not end else self.day(end)
 
     def iso(self, ts: datetime | None) -> str | None:
         return ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if ts else None
@@ -92,7 +98,37 @@ def _stat_line(session: Session, quote=str) -> str:
         parts.append(f"{_plural(s['mcp_calls'], 'MCP call')} ({', '.join(quote(name) for name in servers)})")
     if s["hosts"]:
         parts.append(_plural(len(s["hosts"]), "remote host"))
+    if session.unread_scripts:
+        parts.append(_plural(session.unread_scripts, "script") + " not followed")
+    if session.skipped_lines:
+        parts.append(_plural(session.skipped_lines, "line") + " not read")
+    if session.cut_results:
+        parts.append(_plural(session.cut_results, "result") + " cut")
     return " · ".join(parts)
+
+
+def not_read(sessions: list[Session], unread: list[Session], problems: list[str], show: PathDisplay) -> list[str]:
+    """One line for each thing that could not be read: an agent's folder, a whole log, or lines of a log.
+
+    An empty list means every log that was found was read to its end. Anything else means the report has a
+    gap, and a gap is where an incident can hide.
+    """
+    out = [clip(p, 160) for p in problems]
+    for s in [*unread, *sessions]:
+        name = f"{s.agent} {_id(s)}"
+        out += [f"{name}: {show.text(clip(p, 160))}" for p in s.problems]
+        if s.skipped_lines:
+            out.append(f"{name}: {_plural(s.skipped_lines, 'line')} could not be read")
+        if s.cut_results:
+            out.append(f"{name}: {_plural(s.cut_results, 'tool result')} longer than {MAX_RESULT:,} characters, "
+                       "read only that far")
+    return out
+
+
+def _gap_note(gaps: list[str]) -> str:
+    one = len(gaps) == 1
+    return (f"Not all of the logs could be read. {_plural(len(gaps), 'gap')} {'is' if one else 'are'} listed at the "
+            f"end, and this report says nothing about what is in {'it' if one else 'them'}.")
 
 
 def _counts(findings: list[Finding]) -> str:
@@ -109,9 +145,11 @@ def _header(session: Session, clock: Clock, show: PathDisplay) -> str:
     return "  ".join(b for b in bits if b)
 
 
-def render_text(results: list[tuple[Session, list[Finding]]], clock: Clock, show: PathDisplay, scope: str) -> str:
+def render_text(results: list[tuple[Session, list[Finding]]], clock: Clock, show: PathDisplay, scope: str,
+                gaps: list[str] | tuple = ()) -> str:
     everything = [f for _, fs in results for f in fs]
-    out = [f"blackbox {__version__}: {_plural(len(results), 'session')} {scope} · {_counts(everything)}", ""]
+    out = [f"blackbox {__version__}: {_plural(len(results), 'session')} {scope} · {_counts(everything)}"]
+    out += [_gap_note(list(gaps)), ""] if gaps else [""]
     quiet = 0
     for session, findings in results:
         if not findings:
@@ -119,6 +157,7 @@ def render_text(results: list[tuple[Session, list[Finding]]], clock: Clock, show
             continue
         out.append(_header(session, clock, show))
         out.append("  " + _stat_line(session))
+        out += [f"  note: {clip(note, 300)}" for note in session.notes]
         for f in findings[:4]:
             times = f" ({f.count} times)" if f.count > 1 else ""
             out.append(f"  {f.severity.value.upper():<9} {clock.time(f.ts)}  {show.text(clip(f.title, 150))}{times}")
@@ -127,22 +166,41 @@ def render_text(results: list[tuple[Session, list[Finding]]], clock: Clock, show
         out.append("")
     if quiet:
         out.append(f"{_plural(quiet, 'session')} with no findings. `blackbox list` shows them.")
-    if not results:
+    unread = [s for s, findings in results if s.unread_scripts and not findings]
+    if unread:
+        out.append(f"{_plural(len(unread), 'session')} with no findings ran scripts blackbox could not follow, so "
+                   f"commands may be missing there: {', '.join(_id(s) for s in unread[:6])}"
+                   + (f" and {len(unread) - 6} more" if len(unread) > 6 else ""))
+    noted = [s for s, findings in results if s.notes and not findings]
+    if noted:
+        out.append(f"{_plural(len(noted), 'session')} with no findings {'has' if len(noted) == 1 else 'have'} a note about "
+                   f"how the logs were read. `blackbox timeline` shows it: {', '.join(_id(s) for s in noted[:6])}"
+                   + (f" and {len(noted) - 6} more" if len(noted) > 6 else ""))
+    if not results and not gaps:
         out.append("No sessions found. Try --since all, or --home to read another home folder.")
+    if gaps:
+        out += ["", "Could not be read:"] + [f"  {line}" for line in gaps[:20]]
+        out += [f"  and {len(gaps) - 20} more: --format json lists them all"] if len(gaps) > 20 else []
     return "\n".join(out).rstrip() + "\n"
 
 
-def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, show: PathDisplay, scope: str) -> str:
+def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, show: PathDisplay, scope: str,
+                    gaps: list[str] | tuple = ()) -> str:
     everything = [f for _, fs in results for f in fs]
     out = ["# blackbox report", "",
            f"blackbox {__version__}. {_plural(len(results), 'session')} {scope}. {_counts(everything).capitalize()}.",
            f"Times are {'UTC' if clock.utc else 'local'}.", ""]
+    if gaps:
+        out += [f"**{_gap_note(list(gaps))}**", ""]
     for session, findings in results:
         s = stats(session)
         out += [f"## {session.agent} {code(_id(session))}", "",
                 f"- Session: {code(_id(session, 80))}",
-                f"- When: {clock.day(session.start)} to {clock.time(session.end)} ({duration(session.start, session.end) or 'unknown length'})"
-                + (". The log has no times, so this is the file's time" if session.clock == "file" else ""),
+                f"- When: {clock.day(session.start)} to {clock.until(session.start, session.end)} "
+                f"({duration(session.start, session.end) or 'unknown length'})"
+                + (". The log has no times, so this is the file's time" if session.clock == "file" else "")
+                + (". The log times each prompt, not each action, so an action shows the time of its prompt"
+                   if session.clock == "turn" else ""),
                 f"- Project: {code(show(session.cwd)) if session.cwd else 'unknown'}"]
         if session.model or session.version:
             out.append(f"- Model and version: {code(clip(session.model, 60)) if session.model else 'unknown'}, "
@@ -155,6 +213,15 @@ def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, 
                    + (f" and {len(session.paths) - 3} more" if len(session.paths) > 3 else ""))
         if session.skipped_lines:
             out.append(f"- Lines skipped because they could not be read: {session.skipped_lines}")
+        out += [f"- Note: {code(clip(note, 300))}" for note in session.notes]     # a note can quote the log
+        if session.cut_results:
+            out.append(f"- Tool results read only to their first {MAX_RESULT:,} characters: {session.cut_results}")
+        out += [f"- Not read: {code(show.text(clip(p, 160)))}" for p in session.problems]
+        if session.unread_scripts:
+            short = _typed_id(session)
+            out.append(f"- Scripts not followed: {session.unread_scripts}. Each ran tools in a way blackbox cannot read "
+                       f"from its text, so commands may be missing here"
+                       + (f". {code('blackbox timeline ' + short)} shows them" if short else ""))
         out.append("")
         if findings:
             out += ["### Findings", ""]
@@ -187,17 +254,25 @@ def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, 
     used = sorted({f.rule for f in everything})
     if used:
         out += ["## Rules", ""] + [f"- {r}: {RULES[r]}" for r in used] + [""]
+    if gaps:
+        out += ["## Could not be read", ""] + [f"- {code(line)}" for line in gaps] + [""]
     return "\n".join(out).rstrip() + "\n"
 
 
-def to_dict(results: list[tuple[Session, list[Finding]]], clock: Clock, show: PathDisplay) -> dict:
+def to_dict(results: list[tuple[Session, list[Finding]]], clock: Clock, show: PathDisplay,
+            gaps: list[str] | tuple = ()) -> dict:
     return {
         "tool": "blackbox", "version": __version__,
+        # False when a log, or part of one, could not be read. `not_read` says which.
+        "complete": not gaps, "not_read": list(gaps),
         "sessions": [{
             "agent": s.agent, "id": redact(s.id), "project": show(s.cwd), "model": redact(s.model),
             "agent_version": redact(s.version), "approval": redact(s.approval), "sandbox": redact(s.sandbox), "clock": s.clock,
             "start": clock.iso(s.start), "end": clock.iso(s.end),
-            "logs": [show(p) for p in s.paths], "skipped_lines": s.skipped_lines,
+            "logs": [show(p) for p in s.paths], "skipped_lines": s.skipped_lines, "unread_scripts": s.unread_scripts,
+            "notes": [redact(note) for note in s.notes],
+            "cut_results": s.cut_results,
+            "problems": [show.text(redact(p)) for p in s.problems],
             "stats": stats(s),
             "findings": [{"rule": f.rule, "severity": f.severity.value, "time": clock.iso(f.ts),
                           "title": show.text(redact(f.title)), "evidence": show.text(redact(f.evidence)),
@@ -205,7 +280,7 @@ def to_dict(results: list[tuple[Session, list[Finding]]], clock: Clock, show: Pa
                           "event": f.seq} for f in fs],
             "events": [{"n": e.seq, "time": clock.iso(e.ts), "kind": e.kind, "tool": redact(e.tool),
                         **({"server": redact(e.server)} if e.server else {}), **({"subagent": True} if e.sub else {}),
-                        **({"error": True} if e.error else {}),
+                        **({"error": True} if e.error else {}), **({"note": e.note} if e.note else {}),
                         # Redact the whole text, then cut: a token that crosses a cut is not left half shown, and a
                         # long key replaced by its label cannot pull text from past an earlier cut into view.
                         "text": show.text(redact(e.text)[:2000])} for e in s.events if e.kind != REPLY],
@@ -228,7 +303,7 @@ def render_list(sessions: list[Session], clock: Clock, show: PathDisplay) -> str
 
 def render_timeline(session: Session, findings: list[Finding], clock: Clock, show: PathDisplay,
                     verbose: bool = False) -> str:
-    out = [_header(session, clock, show), "  " + _stat_line(session), ""]
+    out = [_header(session, clock, show), "  " + _stat_line(session), *(f"  note: {clip(n, 300)}" for n in session.notes), ""]
     by_event: dict[int, list[Finding]] = {}
     for f in findings:
         by_event.setdefault(f.seq, []).append(f)
@@ -241,6 +316,8 @@ def render_timeline(session: Session, findings: list[Finding], clock: Clock, sho
                 bits.append(_plural(quiet[READ], "file") + " read")
             if quiet[SEARCH]:
                 bits.append(_plural(quiet[SEARCH], "search") if quiet[SEARCH] == 1 else f"{quiet[SEARCH]} searches")
+            if quiet[TOOL]:
+                bits.append(_plural(quiet[TOOL], "other tool call"))
             out.append(f"{'':8}  {'':8} {', '.join(bits)}")
             quiet.clear()
 
@@ -248,14 +325,15 @@ def render_timeline(session: Session, findings: list[Finding], clock: Clock, sho
         marks = by_event.get(e.seq, [])
         if e.kind == REPLY and not verbose:
             continue
-        if e.kind in (READ, SEARCH) and not verbose and not marks:
+        if e.kind in (READ, SEARCH, TOOL) and not verbose and not marks and not e.note:
             quiet[e.kind] += 1
             continue
         flush()
-        label = clip(f"{e.server}:{e.tool}", 80) if e.kind == MCP else ""
+        label = clip(f"{e.server}:{e.tool}", 80) if e.kind == MCP else clip(e.tool, 40) if e.kind == TOOL else ""
         text = " ".join(x for x in (label, show.text(clip(e.text, 300 if verbose else 120))) if x)
         tail = "  (sub-agent)" if e.sub else ""
         tail += "  (failed)" if e.error else ""
+        tail += f"  ({e.note})" if e.note else ""
         out.append(f"{clock.time(e.ts, True)}  {e.kind:<8} {text}{tail}")
         if verbose and e.output and e.kind != PROMPT:
             out.append(f"{'':8}  {'':8} -> {show.text(clip(e.output, 140))}")
