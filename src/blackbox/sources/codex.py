@@ -152,7 +152,7 @@ def parse(ref: SessionRef) -> Session:
     events: list[Event] = []
     seen: set[tuple] = set()                        # a forked thread starts with a copy of its parent's items
     for n, path in enumerate(ref.paths):
-        thread = _Thread(session, events, seen, main=n == 0)
+        thread = _Thread(session, events, seen, main=n == 0, alone=len(ref.paths) == 1)
         thread.read(path)
         seen |= thread.own
     if len(ref.paths) > 1 and all(e.ts for e in events):
@@ -165,8 +165,9 @@ def parse(ref: SessionRef) -> Session:
 class _Thread:
     """One rollout file."""
 
-    def __init__(self, session: Session, events: list[Event], seen: set, main: bool):
+    def __init__(self, session: Session, events: list[Event], seen: set, main: bool, alone: bool = False):
         self.session, self.events, self.seen = session, events, seen
+        self.alone = alone                          # the only file of its session: nothing can be a copy from another
         self.own: set[tuple] = set()                # items of this file. Only another file's items count as copies
         self.sub = not main
         self.pending: dict[str, Event] = {}         # call id -> event, for calls outside code mode
@@ -249,8 +250,8 @@ class _Thread:
         call_id = str(item.get("call_id") or item.get("id") or "")
         # A forked thread starts with a copy of its parent's items. A copy has the same ID and the same content. A
         # file that only claims the ID of an item, with other content, is not a copy and is read.
-        key = (itype, item.get("id") or item.get("call_id"), _digest(item))
-        if isinstance(key[1], str) and key[1]:
+        key = (itype, item.get("id") or item.get("call_id"), "" if self.alone else _digest(item))
+        if not self.alone and isinstance(key[1], str) and key[1]:
             if key in self.seen:
                 return
             self.own.add(key)
@@ -398,7 +399,8 @@ class _Thread:
                 queue.remove(event)
 
     def more_output(self, event: Event, text: str) -> None:
-        if text:
+        # What the model was given back is often what Codex recorded for the command. The same text is kept once.
+        if text and not (event.output and text.strip() in event.output):
             event.output = (f"{event.output}\n{text}" if event.output else text)[:_KEEP]
 
     # What Codex itself recorded
@@ -410,7 +412,7 @@ class _Thread:
             return
         if itype == "Extension" and not str(item.get("kind", "")).startswith("web."):
             return
-        if isinstance(iid, str) and iid:
+        if not self.alone and isinstance(iid, str) and iid:
             key = ("item", iid, _digest(item))
             if key in self.seen:
                 return                              # the same record in another file of the thread: a copy
