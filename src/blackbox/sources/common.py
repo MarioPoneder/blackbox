@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -13,7 +14,8 @@ from typing import BinaryIO, Iterator
 from ..model import COMMAND, FETCH, MCP, READ, SEARCH, SUBAGENT, TOOL, WRITE, Event, Session
 
 # A log is written by the agent, on a machine the agent controls, so its size and shape are not to be trusted.
-MAX_LINE = 64_000_000       # bytes of one line. A longer line is passed over and counted
+MAX_LINE = 64_000_000       # bytes of one line that are held whole. A longer line is read with its long texts cut
+MAX_TEXT = 1_000_000        # bytes kept of each text in a line longer than MAX_LINE
 MAX_FILE = 16_000_000_000   # bytes read from one log
 MAX_RESULT = 400_000        # characters of one tool result that are kept. The rules read no further than this
 MAX_WHOLE = 256_000_000     # bytes of a log that is one JSON document and has to be read whole
@@ -66,26 +68,120 @@ def read_problem(path: Path, exc: BaseException) -> str:
     return f"could not read {path.name}: {reason}"
 
 
-def iter_jsonl(path: Path, problems: list[str] | None = None) -> Iterator[dict | None]:
+class _Shortener:
+    """Copies a line that is too long to hold, with every text in it cut to MAX_TEXT bytes.
+
+    What makes a line of a log that long is one text: a file that was read, a picture, or padding put there so
+    that the line is passed over. The command on such a line is short. So the line is read piece by piece, the
+    start of every text is kept and the rest is dropped, and what is left is read as the line. Memory stays
+    bounded: at most MAX_LINE bytes are kept, and a line that still does not fit is given up.
+    """
+
+    _BODY = re.compile(rb'(?:[^"\\]+|\\.)*', re.DOTALL)      # the inside of a JSON text, up to its closing quote
+    _HALF_ESCAPE = re.compile(rb"u[0-9a-fA-F]{0,3}\Z")
+
+    def __init__(self) -> None:
+        self.out = bytearray()
+        self.in_text, self.kept, self.carry = False, 0, b""
+        self.cut = 0                # texts that were longer than MAX_TEXT
+        self.failed = False
+
+    def feed(self, piece: bytes) -> None:
+        if self.failed:
+            return
+        data, self.carry = (self.carry + piece if self.carry else piece), b""
+        pos, n = 0, len(data)
+        while pos < n:
+            if not self.in_text:
+                quote = data.find(b'"', pos)
+                self.out += data[pos:n if quote < 0 else quote + 1]
+                if quote < 0:
+                    break
+                pos, self.in_text, self.kept = quote + 1, True, 0
+                continue
+            end = self._BODY.match(data, pos).end()
+            if end == n or data[end] != 0x22:           # the text goes on in the next piece
+                end = self._whole_escapes(data, pos, end)
+                self.carry = data[end:]
+                self._take(data, pos, end)
+                break
+            self._take(data, pos, end)
+            self.out += b'"'
+            pos, self.in_text = end + 1, False
+        if len(self.out) > MAX_LINE or len(self.carry) > 16:
+            self.failed = True
+            self.out.clear()
+
+    @classmethod
+    def _whole_escapes(cls, data: bytes, start: int, end: int) -> int:
+        """`end` moved back so that no escape (a backslash and what it takes) is split there."""
+        m = cls._HALF_ESCAPE.search(data, max(start, end - 4), end)
+        at = m.start() if m else end
+        run = at
+        while run > start and data[run - 1] == 0x5C:
+            run -= 1
+        if (at - run) % 2:                              # an odd run of backslashes: the last one starts an escape
+            return at - 1
+        return end
+
+    def _take(self, data: bytes, start: int, end: int) -> None:
+        room = MAX_TEXT - self.kept
+        if end - start <= room:
+            self.out += data[start:end]
+            self.kept += end - start
+            return
+        if self.kept < MAX_TEXT:
+            stop = self._whole_escapes(data, start, start + max(room, 0))
+            self.out += data[start:stop]
+        if self.kept <= MAX_TEXT:
+            self.cut += 1
+        self.kept = MAX_TEXT + 1
+
+    def line(self) -> bytes | None:
+        return None if self.failed or self.in_text or self.carry else bytes(self.out)
+
+
+def iter_jsonl(path: Path, problems: list[str] | None = None, digests: bool = False) -> Iterator:
     """Each line as a dict. A line that cannot be read yields None so the caller can count it.
 
     A file that cannot be opened, or is larger than a log can be, is noted in `problems`, so that a session
-    which seems empty is not taken for one where nothing happened.
+    which seems empty is not taken for one where nothing happened. A line too long to hold is read with its long
+    texts cut short, so that the command on it is still reported, and `problems` says which line that was.
+
+    With `digests`, each item is (line, digest of the line's bytes), so that a caller can tell a copy of a line
+    from another line under the same ID.
     """
     problems = [] if problems is None else problems
     try:
         with open_log(path) as fh:
-            read, first = 0, True
+            read, first, number = 0, True, 0
             while read <= MAX_FILE:
                 line = fh.readline(MAX_LINE + 1)
                 if not line:
                     return
                 read += len(line)
+                number += 1
                 if len(line) > MAX_LINE and not line.endswith(b"\n"):
-                    while line and not line.endswith(b"\n") and read <= MAX_FILE:     # pass over the rest of it
+                    short = _Shortener()
+                    while line and read <= MAX_FILE:
+                        short.feed(line)
+                        if line.endswith(b"\n"):
+                            break
                         line = fh.readline(1 << 20)
                         read += len(line)
-                    yield None      # too long to hold in memory: counted like any other line that cannot be read
+                    line = short.line()
+                    where = f"line {number} of {path.name} is longer than {MAX_LINE // 1_000_000} MB"
+                    try:
+                        obj = json.loads(line.decode("utf-8", errors="replace")) if line else None
+                    except (ValueError, RecursionError):
+                        obj = None
+                    if not isinstance(obj, dict):
+                        problems.append(f"{where} and could not be read, so what it holds is missing")
+                        yield (None, b"") if digests else None
+                        continue
+                    problems.append(f"{where}: {short.cut} of its texts {'was' if short.cut == 1 else 'were'} read only "
+                                    f"to the first {MAX_TEXT:,} bytes")
+                    yield (obj, hashlib.blake2b(line, digest_size=12).digest()) if digests else obj
                     continue
                 if first:
                     line, first = line.removeprefix(b"\xef\xbb\xbf"), False    # a byte order mark is not content
@@ -94,9 +190,9 @@ def iter_jsonl(path: Path, problems: list[str] | None = None) -> Iterator[dict |
                 try:
                     obj = json.loads(line.decode("utf-8", errors="replace"))
                 except (ValueError, RecursionError):
-                    yield None
-                    continue
-                yield obj if isinstance(obj, dict) else None
+                    obj = None
+                obj = obj if isinstance(obj, dict) else None
+                yield (obj, hashlib.blake2b(line, digest_size=12).digest()) if digests else obj
             problems.append(f"{path.name} is larger than {MAX_FILE // 1_000_000_000} GB: the rest was not read")
     except OSError as exc:
         problems.append(read_problem(path, exc))

@@ -42,20 +42,27 @@ def discover(home: Path, environ: dict) -> list[SessionRef]:
 
 def parse(ref: SessionRef) -> Session:
     session = Session(AGENT, ref.id, list(ref.paths))
-    seen: set[str] = set()
+    seen: dict[str, bytes] = {}                     # uuid -> digest of the line that carried it first
+    reused = 0
     events: list[Event] = []
     for path in ref.paths:
         pending: dict[str, Event] = {}
-        for obj in iter_jsonl(path, session.problems):
+        for obj, digest in iter_jsonl(path, session.problems, digests=True):
             if obj is None:
                 session.skipped_lines += 1
                 continue
             with tolerant(session):
                 uuid = obj.get("uuid")
                 if isinstance(uuid, str):
-                    if uuid in seen:
+                    # A resumed session repeats lines of the one before it, byte for byte. Such a copy is read once.
+                    # A line that only carries the uuid of an earlier one is another line: it is read, and noted.
+                    earlier = seen.get(uuid)
+                    if earlier is None:
+                        seen[uuid] = digest
+                    elif earlier == digest:
                         continue
-                    seen.add(uuid)
+                    else:
+                        reused += 1
                 kind = obj.get("type")
                 if kind not in ("user", "assistant"):
                     continue
@@ -100,6 +107,9 @@ def parse(ref: SessionRef) -> Session:
                             event.error = bool(block.get("is_error"))
                             # What a write tool returns is the agent's own text, not something it read.
                             event.output = None if event.kind == WRITE else kept(session, as_text(block.get("content")))
+    if reused:
+        session.notes.append(f"{reused} line{'' if reused == 1 else 's'} carried the uuid of an earlier line with other "
+                             "content. Each was read as a line of its own")
     if len(ref.paths) > 1 and all(e.ts for e in events):
         events.sort(key=lambda e: e.ts)  # stable: weaves sub-agent work into the main timeline
     for event in events:
