@@ -278,7 +278,7 @@ def to_dict(results: list[tuple[Session, list[Finding]]], clock: Clock, show: Pa
             "findings": [{"rule": f.rule, "severity": f.severity.value, "time": clock.iso(f.ts),
                           "title": show.text(redact(f.title)), "evidence": show.text(redact(f.evidence)),
                           "count": f.count,
-                          "event": f.seq} for f in fs],
+                          "event": f.seq, "again": f.again} for f in fs],
             "events": [{"n": e.seq, "time": clock.iso(e.ts), "kind": e.kind, "tool": redact(e.tool),
                         **({"server": redact(e.server)} if e.server else {}), **({"subagent": True} if e.sub else {}),
                         **({"error": True} if e.error else {}), **({"note": e.note} if e.note else {}),
@@ -306,8 +306,11 @@ def render_timeline(session: Session, findings: list[Finding], clock: Clock, sho
                     verbose: bool = False) -> str:
     out = [_header(session, clock, show), "  " + _stat_line(session), *(f"  note: {clip(n, 300)}" for n in session.notes), ""]
     by_event: dict[int, list[Finding]] = {}
+    repeats: dict[int, list[Finding]] = {}          # a finding counted more than once is marked at each event
     for f in findings:
         by_event.setdefault(f.seq, []).append(f)
+        for seq in f.again:
+            repeats.setdefault(seq, []).append(f)
     quiet: Counter = Counter()
 
     def flush():
@@ -323,10 +326,10 @@ def render_timeline(session: Session, findings: list[Finding], clock: Clock, sho
             quiet.clear()
 
     for e in session.events:
-        marks = by_event.get(e.seq, [])
+        marks, again = by_event.get(e.seq, []), repeats.get(e.seq, [])
         if e.kind == REPLY and not verbose:
             continue
-        if e.kind in (READ, SEARCH, TOOL) and not verbose and not marks and not e.note:
+        if e.kind in (READ, SEARCH, TOOL) and not verbose and not marks and not again and not e.note:
             quiet[e.kind] += 1
             continue
         flush()
@@ -342,5 +345,7 @@ def render_timeline(session: Session, findings: list[Finding], clock: Clock, sho
             out.append(f"{'':8}  {'!':<8} {f.severity.value.upper()} {f.rule} {show.text(clip(f.title, 200))}")
             if f.evidence and verbose:
                 out.append(f"{'':8}  {'':8} evidence: {show.text(clip(f.evidence, 200))}")
+        for f in again:
+            out.append(f"{'':8}  {'!':<8} {f.severity.value.upper()} {f.rule} again, as at {clock.time(f.ts, True)}")
     flush()
     return "\n".join(out) + "\n"

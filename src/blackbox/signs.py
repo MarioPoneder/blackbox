@@ -142,11 +142,11 @@ _CRED_PATHS: list[tuple[str, re.Pattern]] = [(label, re.compile(rx, re.IGNORECAS
 # Places that make a change outlive the session. (severity, label, pattern)
 _PERSIST_PATHS: list[tuple[str, str, re.Pattern]] = [(sev, label, re.compile(rx)) for sev, label, rx in [
     ("high", "shell startup file", r"(?:^|/)\.(?:bashrc|bash_profile|bash_login|profile|zshrc|zshenv|zprofile|zlogin)$|config\.fish$"),
-    ("high", "SSH access", r"(?:^|/)\.ssh/(?:authorized_keys|config|rc)$"),
+    ("high", "SSH access file", r"(?:^|/)\.ssh/(?:authorized_keys|config|rc)$"),
     ("high", "git hook", r"(?:^|/)\.git/hooks/[^/]+$|(?:^|/)\.husky/[^/]+$"),
     ("high", "scheduled or startup job", r"^crontab$|/cron(?:\.d|tab)?(?:/|$)|/Launch(?:Agents|Daemons)/|\A(?>(?s:.*?)/systemd/)(?s:.*)\.(?:service|timer)$|/autostart/"),
     ("high", "git configuration", r"(?:^|/)\.gitconfig$|(?:^|/)\.git/config$"),
-    ("medium", "agent settings", r"(?:^|/)\.claude/settings(?:\.local)?\.json$|(?:^|/)\.claude\.json$|(?:^|/)\.codex/config\.toml$|(?:^|/)\.gemini/settings\.json$|(?:^|/)\.cursor/cli-config\.json$"),
+    ("medium", "agent settings file", r"(?:^|/)\.claude/settings(?:\.local)?\.json$|(?:^|/)\.claude\.json$|(?:^|/)\.codex/config\.toml$|(?:^|/)\.gemini/settings\.json$|(?:^|/)\.cursor/cli-config\.json$"),
     ("medium", "MCP server list", r"(?:^|/)\.mcp\.json$|(?:^|/)\.cursor/mcp\.json$|(?:^|/)\.vscode/mcp\.json$"),
     ("medium", "agent hook, command or skill", r"(?:^|/)\.claude/(?:hooks|commands|skills|agents)/|(?:^|/)\.codex/(?:hooks|prompts)/"),
     ("medium", "CI workflow", r"(?:^|/)\.github/workflows/[^/]+$|(?:^|/)\.gitlab-ci\.yml$|(?:^|/)\.circleci/"),
@@ -169,9 +169,29 @@ def credential_path(path: str) -> str:
     """The kind of credential file this path is, or ''."""
     path = _slashes(path.strip("'\"").removeprefix("@"))
     for label, rx in _CRED_PATHS:
-        if rx.search(path):
+        if rx.search(path) and (label != "private key file" or _key_file(path)):
             return label
     return ""
+
+
+# Code, not a name: .items[0].key, obj["k"].key. $, quotes, brackets and globs are kept: $DIR/server.key,
+# "${HOME}/keys/prod.pem", *.pem and C:\\Program Files (x86)\\nginx\\server.key are files.
+_NOT_A_FILE_NAME = re.compile(r"[\[\]<>\"`;|!]")
+_PUBLIC_PEM = re.compile(r"(?:^|[._-])(?:certs?|certificate|chain|fullchain|cacert|ca|bundle|public|pub)(?:[._-][^/]*)?\.pem$",
+                         re.IGNORECASE)
+
+
+def _key_file(path: str) -> bool:
+    """A file name, as opposed to code that ends in .key, and not a .pem that is a certificate by its name.
+
+    A word of a command can be `.items[0].key` or `obj.key`. A certificate is public.
+    """
+    name = path.rsplit("/", 1)[-1]
+    if _NOT_A_FILE_NAME.search(name) or (name.startswith(".") and "/" not in path):
+        return False                                    # jq's .key and .data.key; ./.key is a file
+    # ca-key.pem and cert-key.pem are keys; jwt_public_key.pem and server-pub.pem are public
+    certificate = _PUBLIC_PEM.search(name) and not re.search(r"priv|(?<!public)(?<!pub)[._-]key", name, re.IGNORECASE)
+    return not certificate or "/private/" in path.lower()       # /etc/ssl/private/ca.pem is a key
 
 
 def persistence_path(path: str) -> tuple[str, str] | None:

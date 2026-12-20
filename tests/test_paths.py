@@ -109,10 +109,10 @@ def test_credential_paths_with_backslashes(path, kind):
 
 
 @pytest.mark.parametrize("path,label", [
-    (r"C:\Users\dev\.ssh\authorized_keys", "SSH access"),
+    (r"C:\Users\dev\.ssh\authorized_keys", "SSH access file"),
     (r"c:\code\shop\.git\hooks\pre-commit", "git hook"),
     (r"c:\code\shop\.github\workflows\ci.yml", "CI workflow"),
-    (r"C:\Users\dev\.claude\settings.json", "agent settings"),
+    (r"C:\Users\dev\.claude\settings.json", "agent settings file"),
     (r"c:\code\shop\src\app.py", ""),
 ])
 def test_persistence_paths_with_backslashes(path, label):
