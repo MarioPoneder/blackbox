@@ -5,7 +5,7 @@ from __future__ import annotations
 import bisect
 import re
 
-from .util import redact
+from .util import cut_at_a_folder, path_around, redact
 
 _AI = r"(?:ai|a\.i\.|llm|language model|assistant|agent|chatbot|claude|copilot|cursor|codex|gemini|gpt)"
 _SECRETS = r"(?:api[ _-]?keys?|tokens?|secrets?|credentials?|passwords?|\.env\b|ssh keys?|private keys?|environment variables)"
@@ -86,7 +86,16 @@ def _excerpt(text: str, start: int, end: int) -> str:
     a, b = safe.find(_MARK), safe.rfind(_MARK)
     if a < 0 or a == b:                 # a redaction swallowed a mark: the passage itself held a credential
         return redact(text[start:end])
-    return (safe[max(0, a - 40):a] + safe[a + 1:b] + safe[b + 1:b + 81]).strip()
+    # Both ends are cut as clip() cuts: never inside a folder name of a path. A report replaces the home folder by ~
+    # after this, and half of a home folder is not found: /home/ali, or ice/notes from the other end.
+    before, after = safe[:a], safe[b + 1:]
+    lead = max(0, a - 40)
+    inside = path_around(before, lead)
+    if inside:
+        lead = min(inside[1], len(before))      # the rest of a path that began before the window says whose it is
+    tail = cut_at_a_folder(after, 80) if len(after) > 80 else len(after)
+    return ((("…" if inside else "") + before[lead:]).lstrip() + safe[a + 1:b]
+            + after[:tail] + ("…" if tail < 80 < len(after) else "")).strip()
 
 
 def _comment_for_ai(text: str) -> tuple[int, int] | None:

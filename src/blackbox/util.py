@@ -547,20 +547,56 @@ def visible(text: str) -> str:
 def clip(text: str, width: int = 110) -> str:
     """One line, redacted, cut to width. Control characters are shown, never passed to the terminal.
 
-    A cut inside a path or a URL goes back to just after its last slash or backslash. A report replaces the home
-    folder by ~ after the cut, and a folder name cut in two is no longer the home folder: what is left of the user
-    name would be shown.
+    A cut inside a path goes back to just after its last slash or backslash. A report replaces the home folder by ~
+    after the cut, and a folder name cut in two is no longer the home folder: what is left of the user name would be
+    shown. Only a path is cut so: the address of a URL and the expression given to sed are cut where the width ends,
+    because going back to a slash there would hide the host or all of the expression.
     """
     text = visible(redact(" ".join(text.split())))
     if len(text) <= width:
         return text
-    cut = text[: width - 1]
-    if text[width - 1] != " ":                  # the cut falls inside a word
-        word = cut[cut.rfind(" ") + 1:]
-        end = max(word.rfind("/"), word.rfind("\\"))
-        if end >= 0:
-            cut = cut[: len(cut) - len(word) + end + 1]
-    return cut + "…"
+    return text[:cut_at_a_folder(text, width - 1)] + "…"
+
+
+# Where a path can begin: ~, a drive, a share or a slash, at the start of a word or after a character that cannot be
+# part of a name. Not the // of https:// and not the slash of s/a/b/ or src/x: a home folder is written from its root.
+_ROOT = re.compile(r"""(?:^|(?<=[\s"'`=(,\[{@<>|;&:!]))(?:~(?![^\\/…])|[A-Za-z]:(?![^\\/…])|\\\\|/(?!/))|(?<=://)/|(?<=/)[A-Za-z]:(?=[\\/])|"""
+                   r"""(?:^|(?<=[\s"'`=(,\[{@<>|;&:!]))-{1,2}[A-Za-z][A-Za-z-]*?(?=/|[A-Za-z]:[\\/])""")
+_PATH_ENDS = re.compile(r"""[\s"'`=(),\[\]{}<>|;&:…]""")
+_LONGEST_PATH = 4096
+
+
+def path_around(text: str, at: int) -> tuple[int, int] | None:
+    """(start, end) of the path that a cut before text[at] would fall inside, or None when it is not inside one."""
+    if not 0 < at < len(text):
+        return None
+    start = None
+    for m in _ROOT.finditer(text, max(0, at - _LONGEST_PATH), min(len(text), at + 2)):
+        if m.start() < at:                      # C: and \\\\ are roots of two characters, and a cut can part them
+            start = m
+    if start is None:
+        return None
+    begin = body = start.end()
+    if text[start.start()] != "-":
+        begin = start.start()
+    elif text[begin + 1:begin + 2] == ":":      # -IC:\\include: the path, not the flag, and its colon is the drive's
+        body = begin + 2
+    if body < at and _PATH_ENDS.search(text, body, at):
+        return None                             # the path ended before the cut
+    if begin >= at:
+        return None
+    end = _PATH_ENDS.search(text, max(at, body), at + _LONGEST_PATH)
+    end = end.start() if end else min(len(text), at + _LONGEST_PATH)
+    return (begin, end) if end > at else None   # a cut right after the path is not inside it
+
+
+def cut_at_a_folder(text: str, at: int) -> int:
+    """Where to cut text so that at most `at` characters stay and no folder name of a path is cut in two."""
+    inside = path_around(text, at)
+    if not inside:
+        return at
+    back = max(text.rfind("/", inside[0], at), text.rfind("\\", inside[0], at))
+    return back + 1 if back >= 0 else (at if text[inside[0]] == "~" or text[inside[0] + 1:inside[0] + 2] == ":" else inside[0])
 
 
 def parse_ts(value: object) -> datetime | None:
@@ -620,7 +656,8 @@ def _home_pattern(home: str) -> re.Pattern | None:
     drive = re.fullmatch(r"([A-Za-z]):", parts[0]) if parts else None
     if drive and len(parts) > 1:
         letter = drive.group(1)
-        head = rf"(?:(?<![A-Za-z0-9]){letter}:{_SEP}|(?<![\w.~\\/-])/(?:mnt/)?{letter}/+)"
+        # C:\Users\dev at the start of a word, and glued to a flag: -IC:\Users\dev\include
+        head = rf"(?:(?:(?<![A-Za-z0-9])|(?<=(?<![\w-])-[A-Za-z])){letter}:{_SEP}|(?<![\w.~\\/-])/(?:mnt/)?{letter}/+)"
         return re.compile(head + _SEP.join(map(re.escape, parts[1:])) + _NAME_END, re.IGNORECASE)
     if drive or not parts:
         return None  # a bare drive or the root is not a home worth hiding
