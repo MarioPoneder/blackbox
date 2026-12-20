@@ -420,3 +420,47 @@ def test_what_redaction_finds_is_what_private_key_reports():
         left = redact(text)
         for m in finder.finditer(text):
             assert m.group(0) not in left and m.group(0).startswith("-----BEGIN"), name
+
+
+def _texts():
+    """Texts that hold what the patterns look for, and texts that nearly do."""
+    import floor_corpus as corpus
+    yield from (text for text, _ in CASES.values())
+    yield from KEPT
+    yield from (text for text, _ in corpus.secrets(seed=3, n=600))
+    pieces = ["token", "secret", "api", "key", "api-key", "client-secret", "pass", "pwd", "password", "tokenizer", "-", "_", "=", ":", " ",
+              "\n", '"', "'", "\\", "x", "A1", chr(0xE9), chr(0x17F), chr(0x212A), chr(0x131), chr(0x130), ",", "]", "db", "max_tokens",
+              "9", "--", "$", "abcdefgh", "sk-", "sk-ant-", "ghp_", "xoxb-", "AKIA", "npm_", "k_live_", "rk_live_", "SG.", ".",
+              "0123456789abcdefghijklmnopqrstuvwxyzABCD", "Authorization", "authori" + chr(0x17F) + "ation: bearer ", "Bearer ",
+              "Cookie: ", "curl ", "CURL -u a:", "mysql -p", "MySQL -p", "://", "@", "?sig=", "eyJ", "-----BEGIN PRIVATE KEY-----",
+              "pa" + chr(0x17F) + chr(0x17F) + "word=", "ap" + chr(0x131) + "_key=", "ConvertTo-SecureString ", "/", ";", "sudo ",
+              "docker login -p ", "<token>", "</", "AUTHOR" + chr(0x130) + "ZATION: bearer "]
+    rng = random.Random(4)
+    for _ in range(6000):
+        yield "".join(rng.choice(pieces) for _ in range(rng.randint(1, 14)))
+
+
+def test_looking_only_where_a_pattern_can_match_changes_nothing(monkeypatch):
+    """redact() tries most patterns only on a text that holds a word they need, or only where one can begin. With
+    that switched off, every pattern runs over every text. The two must agree."""
+    from blackbox import util
+    texts = list(_texts())
+    fast = [(redact(text), find_secrets(text)) for text in texts]
+    monkeypatch.setattr(util, "_PREFILTER", False)
+    for text, got in zip(texts, fast):
+        assert got == (redact(text), find_secrets(text)), text[:200]
+
+
+def test_the_name_value_reader_finds_what_a_look_at_every_word_finds():
+    """util._Keyed looks only at the words a name begins or ends in. Looking at every word, as it did, finds the same."""
+    from blackbox import util
+
+    class EveryWord(util._Keyed):
+        def _words(self, text):
+            return (m.span() for m in self._RUN.finditer(text))
+
+    for reader in (util._KEYED, util._V010_KEYED):
+        slow = object.__new__(EveryWord)
+        slow.__dict__.update(vars(reader))
+        for text in _texts():
+            assert list(reader.finditer(text)) == list(slow.finditer(text)), text[:200]

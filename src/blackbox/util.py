@@ -118,6 +118,53 @@ SECRET_SHAPES: list[tuple[str, re.Pattern | _PrivateKeys]] = [
     ("Docker access token", re.compile(r"\bdckr_pat_[A-Za-z0-9_-]{20,}")),
     ("private key", _PrivateKeys()),
 ]
+# Where a match of each pattern can begin: at one of these, as written, or so many characters before it. A text
+# is searched for them and the pattern is tried only there, which costs next to nothing on a text without them.
+# tests/test_redaction.py holds this to what the patterns find on their own.
+_SHAPE_STARTS: dict[str, tuple[tuple[str, int], ...]] = {
+    "Anthropic API key": (("sk-ant-", 0),), "OpenAI API key": (("sk-", 0),),
+    "GitHub token": (("ghp_", 0), ("gho_", 0), ("ghu_", 0), ("ghs_", 0), ("ghr_", 0), ("github_pat_", 0)),
+    "Slack token": (("xox", 0), ("xapp-", 0)), "Slack webhook": (("https://hooks.slack.com/services/T", 0),),
+    "AWS access key ID": (("AKIA", 0), ("ASIA", 0)), "Google API key": (("AIza", 0),), "Google OAuth token": (("ya29.", 0),),
+    "GitLab token": (("glpat-", 0),), "Stripe secret key": (("k_live_", 1), ("whsec_", 0)), "npm token": (("npm_", 0),),
+    "PyPI token": (("pypi-", 0),), "Hugging Face token": (("hf_", 0),), "SendGrid API key": (("SG.", 0),),
+    "DigitalOcean token": (("_v1_", 3),), "Docker access token": (("dckr_pat_", 0),),
+}
+_PREFILTER = True       # False runs every pattern over every text. Only the tests set it, to compare the two
+
+
+def _shape_matches(kind: str, rx, text: str):
+    """The matches rx.finditer(text) gives, found by trying rx only where a match of this kind can begin."""
+    if not _PREFILTER or kind not in _SHAPE_STARTS:
+        yield from rx.finditer(text)
+        return
+    starts = set()
+    for literal, before in _SHAPE_STARTS[kind]:
+        at = text.find(literal)
+        while at >= 0:
+            if at >= before:
+                starts.add(at - before)
+            at = text.find(literal, at + 1)
+    done = 0
+    for at in sorted(starts):
+        m = rx.match(text, at) if at >= done else None
+        if m:
+            yield m
+            done = max(m.end(), at + 1)
+
+
+def _lower(text: str) -> str:
+    """The text in lower case, to look for the words a pattern that ignores case needs. Such a pattern takes the
+    long s for an s and the dotted capital I and the dotless i for an i, and so does this."""
+    if text.isascii():
+        return text.lower()
+    return text.replace("\u0130", "i").lower().replace("\u017f", "s").replace("\u0131", "i")
+
+
+def _held(low: str, needs: tuple[str, ...]) -> bool:
+    return not _PREFILTER or any(n in low for n in needs)
+
+
 class _Keyed:
     """NAME=value, NAME: value: a value given away by a name that contains one of `names`.
 
@@ -128,6 +175,7 @@ class _Keyed:
     """
 
     _RUN = re.compile(r"(?i)[A-Z0-9_]+")
+    _IN_RUN = re.compile(r"(?i)[A-Z0-9_]")
     _WORD = re.compile(r"\w")
 
     def __init__(self, names: str, between: str, value: str):
@@ -138,8 +186,7 @@ class _Keyed:
     def finditer(self, text: str):
         """(start, end of the name and separator, end of the value), from the left, as re.finditer would give them."""
         pos = 0
-        for run in self._RUN.finditer(text):
-            p, r = run.span()
+        for p, r in self._words(text):
             if p < pos or (p and self._WORD.match(text, p - 1)):
                 continue                                # inside a match, or not where a word begins
             end = None
@@ -157,6 +204,20 @@ class _Keyed:
             if value:
                 yield p, sep.end(), value.end()
                 pos = value.end()
+
+    def _words(self, text: str):
+        """(start, end) of each word that a name begins or ends in, from the left. No other word can match, and a
+        log is mostly other words: looking at every word of a text took most of the time redaction took."""
+        seen = 0
+        for hit in self.names.finditer(text):
+            for at in (hit.start(), hit.end() - 1):
+                if at < seen or not self._IN_RUN.match(text, at):
+                    continue                            # a word that was looked at, or the hyphen of api-key
+                p = at
+                while p and self._IN_RUN.match(text, p - 1):
+                    p -= 1
+                seen = self._RUN.match(text, p).end()
+                yield p, seen
 
     def sub(self, replace, text: str) -> str:
         """replace(name and separator, value) gives the text that stands for one match."""
@@ -218,47 +279,57 @@ def _commands(rx: re.Pattern, text: str):
             yield m
 
 
-_REDACTIONS: list[tuple[re.Pattern, str]] = [(re.compile(rx), label) for rx, label in [
-    (r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "JWT"),
-    (r"\b[sr]k_test_[A-Za-z0-9]{20,}", "Stripe test key"),
+# (pattern, name for the report, what a text must hold for the pattern to be run: one of each group, in lower case).
+# Each group is part of every match of its pattern, so a pattern that is not run would have found nothing.
+_REDACTIONS: list[tuple[re.Pattern, str, tuple[tuple[str, ...], ...]]] = [(re.compile(rx), label, needs) for rx, label, needs in [
+    (r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "JWT", (("eyj",),)),
+    (r"\b[sr]k_test_[A-Za-z0-9]{20,}", "Stripe test key", (("k_test_",),)),
     # Authorization: Bearer x, "Authorization": "Bearer x", and a bearer token wherever it stands
-    (r"(?i)\bauthorization\\?[\"']?\s*[:=]\s*\\?[\"']?(?:bearer|basic|token)\s+(?P<v>[^\s\"'\\]+)", ""),
+    (r"(?i)\bauthorization\\?[\"']?\s*[:=]\s*\\?[\"']?(?:bearer|basic|token)\s+(?P<v>[^\s\"'\\]+)", "", (("authorization",),)),
     # Authorization: x and Authorization: ApiKey x, when x is long enough to be a token and not a word of prose
-    (r"(?i)\bauthorization\\?[\"']?\s*[:=]\s*\\?[\"']?(?:[a-z][\w-]{0,20}[ \t]+)?(?P<v>[A-Za-z0-9._~+/=-]{16,})", ""),
-    (r"(?i)\bbearer\s+(?P<v>[A-Za-z0-9._~+/=-]{16,})", ""),
+    (r"(?i)\bauthorization\\?[\"']?\s*[:=]\s*\\?[\"']?(?:[a-z][\w-]{0,20}[ \t]+)?(?P<v>[A-Za-z0-9._~+/=-]{16,})", "",
+     (("authorization",),)),
+    (r"(?i)\bbearer\s+(?P<v>[A-Za-z0-9._~+/=-]{16,})", "", (("bearer",),)),
     # Cookie: a=1; b=2. Up to white space, so that a header that ends a line does not take the next line with it
-    (r"(?i)\b(?:set-)?cookie\\?[\"']?\s*:\s*\\?[\"']?(?P<v>[^\s;\"'\\]{6,}(?:;\s*[^\s;\"'\\]+)*)", ""),
+    (r"(?i)\b(?:set-)?cookie\\?[\"']?\s*:\s*\\?[\"']?(?P<v>[^\s;\"'\\]{6,}(?:;\s*[^\s;\"'\\]+)*)", "", (("cookie",),)),
     # ://user:password@host, and ://token@host when what stands before the @ is long enough to be a token
-    (r"://(?P<v>[^/\s:@]+:[^/\s@]+)@", ""),
-    (r"://(?P<v>[^/\s:@]{20,})@", ""),
+    (r"://(?P<v>[^/\s:@]+:[^/\s@]+)@", "", (("://",), ("@",))),
+    (r"://(?P<v>[^/\s:@]{20,})@", "", (("://",), ("@",))),
     # ?sig=, ?key= and the signature of a presigned URL
-    (r"(?i)[?&](?:sig|signature|key|x-amz-signature|x-amz-security-token|x-goog-signature)=(?P<v>[A-Za-z0-9%+/=_.~-]{16,})", ""),
+    (r"(?i)[?&](?:sig|signature|key|x-amz-signature|x-amz-security-token|x-goog-signature)=(?P<v>[A-Za-z0-9%+/=_.~-]{16,})",
+     "", (("sig=", "signature=", "key=", "x-amz-security-token="),)),
     # curl -u user:password and -ubob:password, http -a user:password
     (_command("curl|wget|https?|xh") + r"[^|;&\n]{0,500}?\s(?:(?:-[uU]|--(?i:user|proxy-user))[ =]+|-[uU])[\"']?[^\s:\"']+:"
-     r"(?P<v>[^\s\"']+)", ""),
-    (_command("https?|xh") + r"[^|;&\n]{0,500}?\s(?:-a|--auth)[ =]+[\"']?[^\s:\"']+:(?P<v>[^\s\"']+)", ""),
+     r"(?P<v>[^\s\"']+)", "", (("curl", "wget", "http", "xh"), ("-u", "--user", "--proxy-user"))),
+    (_command("https?|xh") + r"[^|;&\n]{0,500}?\s(?:-a|--auth)[ =]+[\"']?[^\s:\"']+:(?P<v>[^\s\"']+)", "",
+     (("http", "xh"), ("-a ", "-a=", "--auth"))),
     # mysql -pPASSWORD. -P is the port, and `-p name` asks for the password and names a database
     (_command("mysql|mysqldump|mysqladmin|mysqlsh|mariadb|mariadb-dump|mariadb-admin|mycli")
-     + r"[^|;&\n]{0,300}?\s-p(?P<v>(?![\s-])\S+)", ""),
+     + r"[^|;&\n]{0,300}?\s-p(?P<v>(?![\s-])\S+)", "", (("mysql", "mariadb", "mycli"), ("-p",))),
     # sshpass -p PASSWORD, docker login -p PASSWORD, redis-cli -a PASSWORD, mongosh -p PASSWORD
-    (_command("sshpass") + r"[^|;&\n]{0,100}?\s-p[ \t]*" + _WORD_VALUE, ""),
-    (_command("docker|podman|nerdctl") + r"[ \t]+login(?=\s)[^|;&\n]{0,300}?\s-p[ =]*" + _WORD_VALUE, ""),
-    (_command("redis-cli") + r"[^|;&\n]{0,300}?\s-a[ \t]+" + _WORD_VALUE, ""),
-    (_command("mongo|mongosh|mongodump|mongorestore|mongoexport|mongoimport") + r"[^|;&\n]{0,300}?\s-p[ =]+" + _WORD_VALUE, ""),
+    (_command("sshpass") + r"[^|;&\n]{0,100}?\s-p[ \t]*" + _WORD_VALUE, "", (("sshpass",),)),
+    (_command("docker|podman|nerdctl") + r"[ \t]+login(?=\s)[^|;&\n]{0,300}?\s-p[ =]*" + _WORD_VALUE, "",
+     (("docker", "podman", "nerdctl"), ("login",))),
+    (_command("redis-cli") + r"[^|;&\n]{0,300}?\s-a[ \t]+" + _WORD_VALUE, "", (("redis-cli",),)),
+    (_command("mongo|mongosh|mongodump|mongorestore|mongoexport|mongoimport") + r"[^|;&\n]{0,300}?\s-p[ =]+" + _WORD_VALUE,
+     "", (("mongo",),)),
     # aws configure set aws_secret_access_key VALUE
-    (_command("aws") + r"[ \t]+configure[ \t]+set[ \t]+[\w.-]{0,40}(?i:secret|token|password)[\w.-]{0,40}[ \t]+" + _WORD_VALUE, ""),
-    (r"(?i)\bConvertTo-SecureString\s+(?:-String\s+)?(?P<v>\"[^\"\n]+\"|'[^'\n]+'|[^\s-]\S*)", ""),
+    (_command("aws") + r"[ \t]+configure[ \t]+set[ \t]+[\w.-]{0,40}(?i:secret|token|password)[\w.-]{0,40}[ \t]+" + _WORD_VALUE, "",
+     (("aws",), ("configure",))),
+    (r"(?i)\bConvertTo-SecureString\s+(?:-String\s+)?(?P<v>\"[^\"\n]+\"|'[^'\n]+'|[^\s-]\S*)", "", (("convertto-securestring",),)),
     # --password value, --token=value, -Password value
-    (rf"(?i)(?<![\w-])--?(?:{_NAMES}|pass|auth[_-]?token)(?:[ =]+|:)(?P<v>{_VALUE})", ""),
+    (rf"(?i)(?<![\w-])--?(?:{_NAMES}|pass|auth[_-]?token)(?:[ =]+|:)(?P<v>{_VALUE})", "", (("pass", "secret", "token", "key"),)),
     # --http-password value, --vault-password=value. Not --no-password -h db: an option is not a value
-    (rf"(?i)(?<![\w-])--(?!no[_-]|ask[_-]|skip[_-])(?:[a-z0-9]+[_-])+(?:{_NAMES}|pass)(?:[ =]+|:)(?P<v>(?!-){_VALUE})", ""),
+    (rf"(?i)(?<![\w-])--(?!no[_-]|ask[_-]|skip[_-])(?:[a-z0-9]+[_-])+(?:{_NAMES}|pass)(?:[ =]+|:)(?P<v>(?!-){_VALUE})", "",
+     (("pass", "secret", "token", "key"),)),
     # <password>value</password>
-    (rf"(?i)<(?:{_NAMES})>(?P<v>[^<>\n]{{1,200}})</", ""),
+    (rf"(?i)<(?:{_NAMES})>(?P<v>[^<>\n]{{1,200}})</", "", (("</",),)),
 ]]
 # NAME=value, NAME: value, "name": "value", $env:NAME = "value", os.environ['NAME'] = 'value'. The name is what gives
 # the value away. DB_PASS and MYSQL_PWD are such names; PWD, the working directory, is not.
 _KEYED = _Keyed(f"(?:{_NAMES.replace('token', 'token(?!iz)')}|(?<=[_-])(?:pass|pwd)(?![A-Za-z0-9]))",
                 r"\\?[\"']?\]?\s*[=:]\s*", _VALUE)
+_KEYED_NEEDS = ("pass", "secret", "token", "key", "pwd")
 # What stands after such a name and is not a credential. A count of tokens: max_tokens=4096, "input_tokens": 1200.
 _COUNT_NAME = re.compile(r"(?i)(?:tokens|(?:max|min|num|total|input|output|prompt|completion|cached|reasoning)[_-]?token|"
                          r"token[_-]?(?:count|limit|budget|usage|used))")
@@ -301,13 +372,14 @@ _V010_AUTH = re.compile(r"(?i)\b(authorization\s*:\s*(?:bearer|basic|token)\s+)[
 _V010_USERINFO = re.compile(r"(://)[^/\s:@]+:[^/\s@]+@")
 _V010_KEYED = _Keyed(r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)", r"\s*[=:]\s*",
                      r"(?:\"[^\"\s]{6,}\"|'[^'\s]{6,}'|[^\s\"'&;,<>]{6,})")
+_V010_KEYED_NEEDS = ("pass", "secret", "token", "key")
 
 
 def find_secrets(text: str) -> list[tuple[str, str]]:
     """(kind, fingerprint) for each credential-shaped value. The value itself is never returned."""
     out = []
     for kind, rx in SECRET_SHAPES:
-        for m in rx.finditer(text):
+        for m in _shape_matches(kind, rx, text):
             value = m.material if isinstance(m, _Found) else m.group(0)
             out.append((kind, hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:12]))
     return out
@@ -321,17 +393,21 @@ def redact(text: str) -> str:
     is replaced, nothing finds its body. And main's own patterns are part of the union, so a report never shows a
     value that main's reports hid, whatever a newer pattern decides.
     """
-    spans = _hidden_v010(text)
+    low = _lower(text)
+    spans = _hidden_v010(text, low)
     for kind, rx in SECRET_SHAPES:
-        spans.extend((m.start(), m.end(), kind) for m in rx.finditer(text))
-    for rx, label in _REDACTIONS:
+        spans.extend((m.start(), m.end(), kind) for m in _shape_matches(kind, rx, text))
+    for rx, label, needs in _REDACTIONS:
+        if not all(_held(low, group) for group in needs):
+            continue
         hidden = "v" in rx.groupindex
         for m in _commands(rx, text) if "command" in rx.groupindex else rx.finditer(text):
             a, b = m.span("v") if hidden else m.span()
             if not _points_elsewhere(text, a, b):
                 spans.append((a, b, label))
-    for start, mid, end in _KEYED.finditer(text):
-        spans.extend(_named_value(text, start, mid, end))
+    if _held(low, _KEYED_NEEDS):
+        for start, mid, end in _KEYED.finditer(text):
+            spans.extend(_named_value(text, start, mid, end))
     return _leave_out(text, spans)
 
 
@@ -360,7 +436,7 @@ def _named_value(text: str, start: int, mid: int, end: int) -> list[tuple[int, i
     return [(mid, end, "")]
 
 
-def _hidden_v010(text: str) -> list[tuple[int, int, str]]:
+def _hidden_v010(text: str, low: str) -> list[tuple[int, int, str]]:
     """Where main's redact() would leave text out, as spans of `text`.
 
     main ran its patterns one after the other, each over what the one before had left. Here what a pattern hides is
@@ -369,19 +445,22 @@ def _hidden_v010(text: str) -> list[tuple[int, int, str]]:
     """
     spans: list[tuple[int, int, str]] = []
     work = text
-    for _, rx in _V010_SHAPES:
-        work = _blank(rx, work, spans, 0, 0)
-    work = _blank(_V010_AUTH, work, spans, 1, 0)
-    work = _blank(_V010_USERINFO, work, spans, 1, 1)
-    spans.extend((mid, end, "") for _, mid, end in _V010_KEYED.finditer(work) if "<redacted" not in work[mid:end])
+    for kind, rx in _V010_SHAPES:
+        work = _blank(_shape_matches(kind, rx, work), work, spans, 0, 0)
+    if _held(low, ("authorization",)):
+        work = _blank(_V010_AUTH.finditer(work), work, spans, 1, 0)
+    if "://" in text:
+        work = _blank(_V010_USERINFO.finditer(work), work, spans, 1, 1)
+    if _held(low, _V010_KEYED_NEEDS):
+        spans.extend((mid, end, "") for _, mid, end in _V010_KEYED.finditer(work) if "<redacted" not in work[mid:end])
     return spans
 
 
-def _blank(rx: re.Pattern, work: str, spans: list, group: int, keep_last: int) -> str:
-    """Note each match of rx in `spans`, without the text of `group` and the last `keep_last` characters, and give
+def _blank(matches, work: str, spans: list, group: int, keep_last: int) -> str:
+    """Note each of the matches in `spans`, without the text of `group` and the last `keep_last` characters, and give
     back `work` with that part of each match turned into spaces."""
     out, last = [], 0
-    for m in rx.finditer(work):
+    for m in matches:
         a, b = m.end(group) if group else m.start(), m.end() - keep_last
         spans.append((a, b, ""))
         out += [work[last:a], " " * (b - a)]
