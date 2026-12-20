@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,7 +15,7 @@ from .analyse import analyse
 from .collect import collect
 from .model import Session, SessionRef, Severity
 from .report import Clock, render_list, render_markdown, render_text, render_timeline, to_dict
-from .util import PathDisplay, parse_since
+from .util import PathDisplay, is_under, parse_since
 
 
 def _filters(p: argparse.ArgumentParser, sessions: str = "*") -> None:
@@ -23,7 +24,7 @@ def _filters(p: argparse.ArgumentParser, sessions: str = "*") -> None:
                        help="session ID (or its first characters) or the path of a log file")
     p.add_argument("--since", default="7d", help="how far back to look: 36h, 7d, 2w, a date, or 'all' (default: 7d)")
     p.add_argument("--agent", action="append", choices=sorted(sources.READERS), help="only this agent (repeatable)")
-    p.add_argument("--project", type=Path, help="only sessions started in this folder")
+    p.add_argument("--project", help="only sessions started in this folder or below it")
     p.add_argument("--home", type=Path, help="home folder to read (default: yours). Works on an unpacked `collect` archive")
     p.add_argument("--utc", action="store_true", help="show times in UTC instead of local time")
 
@@ -56,9 +57,18 @@ def _select(args) -> tuple[list[SessionRef], Path, str, float]:
     return refs, home, scope, cutoff
 
 
-def _parse_all(refs: list[SessionRef], project: Path | None, cutoff: float = 0.0) -> list[Session]:
+def _project_root(value: str | None) -> str:
+    if not value:
+        return ""
+    # Logs copied from a Windows machine name Windows folders. Elsewhere such a path cannot be resolved, so take it as given.
+    if os.name != "nt" and re.match(r"^(?:[A-Za-z]:[\\/]|\\\\)", value):
+        return value
+    return str(Path(value).expanduser().resolve())
+
+
+def _parse_all(refs: list[SessionRef], project: str | None, cutoff: float = 0.0) -> list[Session]:
     out = []
-    root = str(project.expanduser().resolve()) if project else ""
+    root = _project_root(project)
     for ref in refs:
         session = sources.parse(ref)
         if not session.events:
@@ -66,7 +76,7 @@ def _parse_all(refs: list[SessionRef], project: Path | None, cutoff: float = 0.0
         # Every chat in a Cursor database shares the database's file time, so check the chat's own time.
         if cutoff and ref.extra.get("db") and session.end and session.end.timestamp() < cutoff:
             continue
-        if root and not (session.cwd == root or session.cwd.startswith(root + "/")):
+        if root and not is_under(session.cwd, root):
             continue
         out.append(session)
     return sorted(out, key=lambda s: s.start.timestamp() if s.start else 0, reverse=True)

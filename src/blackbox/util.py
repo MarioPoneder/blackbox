@@ -103,22 +103,68 @@ def duration(start: datetime | None, end: datetime | None) -> str:
     return f"{minutes}m" if minutes < 60 else f"{minutes // 60}h{minutes % 60:02d}m"
 
 
-class PathDisplay:
-    """Shows paths under home as ~ so a report does not carry the username."""
+_SEP = r"[\\/]+"
+# The folder name ends here: at a separator, a space, a quote, other punctuation, a full stop that ends a sentence,
+# or the end of the text. /home/dev.bak is another folder; "saved to /home/dev." is not.
+_NAME_END = r"(?=$|[\\/\s\"'`<>|,;:)\]}*?&]|\.(?![\w-]))"
+# Not the host of a URL: https://collect.example is not a folder named collect.example, file:///home/dev is one.
+_NOT_A_HOST = r"(?!(?<=:)[\\/]{2}(?![\\/]))"
 
-    def __init__(self, home: Path):
-        self.home = str(home).rstrip("/")
+
+def _home_pattern(home: str) -> re.Pattern | None:
+    """Matches the home folder however a log spells it.
+
+    On Windows the drive letter comes in either case, the separator is a backslash or a slash, JSON text
+    doubles the backslash, and Git Bash and WSL write the C: drive as /c/ and /mnt/c/.
+    """
+    parts = [part for part in re.split(_SEP, home) if part]
+    drive = re.fullmatch(r"([A-Za-z]):", parts[0]) if parts else None
+    if drive and len(parts) > 1:
+        letter = drive.group(1)
+        head = rf"(?:(?<![A-Za-z0-9]){letter}:{_SEP}|(?<![\w.~\\/-])/(?:mnt/)?{letter}/+)"
+        return re.compile(head + _SEP.join(map(re.escape, parts[1:])) + _NAME_END, re.IGNORECASE)
+    if drive or not parts:
+        return None  # a bare drive or the root is not a home worth hiding
+    if home.startswith(("\\\\", "//")):  # a home on a network share
+        return re.compile(r"(?<![\w.~\\/-])" + _NOT_A_HOST + r"[\\/]{2,}" + _SEP.join(map(re.escape, parts)) + _NAME_END,
+                          re.IGNORECASE)
+    return re.compile(r"(?<![\w.~/-])" + _NOT_A_HOST + "/+" + "/+".join(map(re.escape, parts)) + _NAME_END)
+
+
+def _path_key(path: str) -> tuple[str, bool]:
+    """A path in one spelling, and whether it is a Windows path. Windows names do not depend on case."""
+    s = path.replace("\\", "/")
+    windows = bool(re.match(r"^(?:[A-Za-z]:(?:/|$)|//)", s))
+    s = re.sub(r"(?<=.)/+", "/", s).rstrip("/") or "/"
+    return (s.casefold() if windows else s), windows
+
+
+def is_under(path: str, root: str) -> bool:
+    """True when path is root or lies inside it, however the two are spelled."""
+    if not path or not root:
+        return False
+    (r, windows), (p, _) = _path_key(root), _path_key(path)
+    if windows:
+        p = re.sub(r"^/(?:mnt/)?([a-z])(?=/|$)", r"\1:", p.casefold())  # Git Bash and WSL spellings of a drive
+    return p == r or p.startswith(r.rstrip("/") + "/")
+
+
+class PathDisplay:
+    """Shows paths under home as ~ so a report does not carry the user name."""
+
+    def __init__(self, home: Path | str):
+        self.home = str(home)
+        self._rx = _home_pattern(self.home)
 
     def __call__(self, p: Path | str) -> str:
-        """One path. Under home it is shown as ~/code/shop."""
-        s = str(p)
-        if self.home and (s == self.home or s.startswith(self.home + "/")):
-            return "~" + visible(redact(s[len(self.home):]))    # a folder can be named after a token as well as anything else
-        return visible(redact(s))
+        """One path. Under home it is shown the same way on every system: ~/code/shop."""
+        s = visible(redact(str(p)))       # a folder can be named after a token as well as anything else
+        m = self._rx.match(s) if self._rx else None
+        return "~" + s[m.end():].replace("\\", "/") if m else s
 
     def text(self, s: str) -> str:
         """Free text, such as a command. Only the home folder is replaced. The rest is left as it was typed.
 
         The text is expected to have been through clip() or visible() already.
         """
-        return s.replace(self.home + "/", "~/") if self.home else s
+        return self._rx.sub("~", s) if self._rx else s

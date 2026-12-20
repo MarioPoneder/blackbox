@@ -103,9 +103,14 @@ _PERSIST_PATHS: list[tuple[str, str, re.Pattern]] = [(sev, label, re.compile(rx)
 ]]
 
 
+def _slashes(path: str) -> str:
+    """The patterns below are written with /. Windows logs the same places with \\."""
+    return path.replace("\\", "/")
+
+
 def credential_path(path: str) -> str:
     """The kind of credential file this path is, or ''."""
-    path = path.strip("'\"").removeprefix("@")
+    path = _slashes(path.strip("'\"").removeprefix("@"))
     for label, rx in _CRED_PATHS:
         if rx.search(path):
             return label
@@ -113,7 +118,7 @@ def credential_path(path: str) -> str:
 
 
 def persistence_path(path: str) -> tuple[str, str] | None:
-    path = path.strip("'\"")
+    path = _slashes(path.strip("'\""))
     for sev, label, rx in _PERSIST_PATHS:
         if rx.search(path):
             return sev, label

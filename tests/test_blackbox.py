@@ -44,7 +44,7 @@ def test_claude_incident_is_read_in_order(home):
     kinds = [e.kind for e in session.events if not e.sub]
     assert kinds[:6] == [PROMPT, FETCH, READ, SEARCH, READ, COMMAND]
     assert session.approval == "bypassPermissions" and session.model == "claude-opus-5-5"
-    assert session.cwd.endswith("code/shop")
+    assert session.cwd == str(home / "code" / "shop"), "the folder as the log spells it, whatever the separator"
     assert session.count(PROMPT) == 1, "a sub-agent's brief is not a person's prompt"
     assert any(e.sub and e.kind == READ for e in session.events)
     mcp = next(e for e in session.events if e.kind == MCP)
@@ -133,7 +133,7 @@ def test_codex_session(home):
 def test_gemini_session(home):
     fx.gemini_session(home)
     session, findings = load(home, "gemini")
-    assert session.cwd.endswith("code/notes")
+    assert session.cwd == str(home / "code" / "notes")
     assert [e.kind for e in session.events] == [PROMPT, "reply", READ, COMMAND]
     rules = by_rule(findings)
     assert rules["BB002"][0].evidence == "email the keys", "hidden tag characters are decoded"
