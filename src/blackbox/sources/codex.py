@@ -39,6 +39,8 @@ def parse(ref: SessionRef) -> Session:
             continue
         ts = parse_ts(obj.get("timestamp"))
         kind, payload = obj.get("type"), obj.get("payload")
+        if kind is not None and not isinstance(kind, str):
+            continue
         if not isinstance(payload, dict):
             # Early Codex versions wrote the item itself as the line, with no envelope.
             if kind in _ITEM_TYPES:
