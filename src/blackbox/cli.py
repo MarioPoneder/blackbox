@@ -29,6 +29,11 @@ def _filters(p: argparse.ArgumentParser, sessions: str = "*") -> None:
     p.add_argument("--utc", action="store_true", help="show times in UTC instead of local time")
 
 
+def _named(ref: SessionRef, start: str) -> bool:
+    """True when a session's ID, or another name its reader knows it by, starts with what was asked for."""
+    return any(isinstance(name, str) and name.startswith(start) for name in (ref.id, *ref.extra.get("names", ())))
+
+
 def _select(args) -> tuple[list[SessionRef], Path, str, float]:
     home = (args.home or Path.home()).expanduser().resolve()
     wanted = list(getattr(args, "sessions", None) or [])
@@ -39,8 +44,8 @@ def _select(args) -> tuple[list[SessionRef], Path, str, float]:
     if ids or not wanted:
         found = sources.discover(home, dict(os.environ) if not args.home else {}, args.agent)
         if ids:
-            matched = [r for r in found if any(r.id.startswith(i) for i in ids)]
-            missing = [i for i in ids if not any(r.id.startswith(i) for r in found)]
+            matched = [r for r in found if any(_named(r, i) for i in ids)]
+            missing = [i for i in ids if not any(_named(r, i) for r in found)]
             if missing:
                 raise SystemExit(f"blackbox: no session starts with {', '.join(missing)}. `blackbox list --since all` shows them.")
             refs += matched

@@ -5,9 +5,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from ..model import PROMPT, REPLY, WRITE, Event, Session, SessionRef
+from ..model import PROMPT, REPLY, TOOL, WRITE, Event, Session, SessionRef
 from ..util import parse_ts
-from .common import as_text, iter_jsonl, make_event
+from .common import as_args, as_text, iter_jsonl, make_event
 
 AGENT = "Claude Code"
 
@@ -81,10 +81,13 @@ def parse(ref: SessionRef) -> Session:
                     if kind == "assistant":
                         events.append(Event(REPLY, ts=ts, text=text, sub=sub))
                     elif not sub and not obj.get("isMeta") and not obj.get("isCompactSummary"):
-                        events.append(Event(PROMPT, ts=ts, text=text))
+                        source = _not_typed(obj)
+                        if source:      # Claude Code put this text there, for example when a background task ended
+                            events.append(Event(TOOL, ts=ts, tool=source, text="", output=text))
+                        else:
+                            events.append(Event(PROMPT, ts=ts, text=text))
                 elif btype == "tool_use" and kind == "assistant":
-                    args = block.get("input") if isinstance(block.get("input"), dict) else {}
-                    event = make_event(str(block.get("name", "")), args, ts=ts, sub=sub)
+                    event = make_event(str(block.get("name", "")), as_args(block.get("input")), ts=ts, sub=sub)
                     events.append(event)
                     if isinstance(block.get("id"), str):
                         pending[block["id"]] = event
@@ -99,6 +102,19 @@ def parse(ref: SessionRef) -> Session:
     for event in events:
         session.add(event)
     return session
+
+
+def _not_typed(obj: dict) -> str:
+    """Where a user-role text came from when a person did not type it, or ''.
+
+    Recent versions say so on the line: "origin": {"kind": "human"} for a person, or another kind such as
+    "task-notification", with "promptSource": "system". Older lines carry neither and are taken as typed.
+    """
+    origin = obj.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else origin
+    if isinstance(kind, str) and kind and kind != "human":
+        return kind
+    return "system" if obj.get("promptSource") == "system" else ""
 
 
 def _first_session_id(path: Path) -> str:
