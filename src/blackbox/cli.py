@@ -5,13 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__, sources
 from .analyse import analyse
-from .collect import collect, logged_home
+from .collect import AGENT_FOLDERS, ArchiveError, collect, logged_home
 from .model import Session, SessionRef, Severity
 from .report import Clock, not_read, render_list, render_markdown, render_text, render_timeline, to_dict
 from .util import PathDisplay, is_under, parse_since
@@ -37,6 +38,34 @@ def _stop(message: str) -> SystemExit:
     """Exit status 2: blackbox could not do what was asked. Status 1 is kept for findings under --fail-on."""
     print(f"blackbox: {message}", file=sys.stderr)
     return SystemExit(2)
+
+
+class _Stopped(BaseException):
+    """The process was told to end: SIGTERM from a supervisor, SIGHUP when the terminal closed."""
+
+    def __init__(self, number: int):
+        self.signal = number
+
+
+class _stopped_by_signals:
+    """While an archive is written, the signals that end a process raise instead, as Ctrl-C does, so that the half
+    of an archive they would leave is taken away."""
+
+    def __enter__(self):
+        def stop(number, frame):
+            raise _Stopped(number)
+        self.before = {}
+        for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+            number = getattr(signal, name, None)
+            try:
+                if number is not None and signal.getsignal(number) is signal.SIG_DFL:
+                    self.before[number] = signal.signal(number, stop)
+            except (ValueError, OSError):       # not the main thread: whoever started this one has the signals
+                pass
+
+    def __exit__(self, *exc) -> None:
+        for number, handler in self.before.items():
+            signal.signal(number, handler)
 
 
 def _select(args) -> tuple[list[SessionRef], Path, str, float, list[str]]:
@@ -155,13 +184,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "collect":
         if args.output.exists():
             raise _stop(f"{args.output} already exists. Choose a new name so evidence is never overwritten.")
+        folders = [home / name for name in AGENT_FOLDERS]
+        if not args.home:       # as the readers do: the folders an agent was told to use are its own
+            folders += [Path(os.environ[name]) for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME") if os.environ.get(name)]
         try:
-            manifest = collect(refs, home, args.output)     # takes away its own half-written archive if it fails
+            with _stopped_by_signals():
+                manifest = collect(refs, home, args.output, folders)    # takes away its own half-written archive if it fails
         except FileExistsError:
             raise _stop(f"{args.output} already exists. Choose a new name so evidence is never overwritten.")
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, _Stopped) as exc:
             print(f"blackbox: stopped. {args.output} was not kept.", file=sys.stderr)
-            raise SystemExit(130)
+            raise SystemExit(128 + (exc.signal if isinstance(exc, _Stopped) else 2))
+        except ArchiveError as exc:
+            raise _stop(f"could not write {args.output}: {exc}. Nothing was kept.")
         except Exception as exc:
             raise _stop(f"could not write {args.output}: {type(exc).__name__}. Nothing was kept.")
         print(f"Wrote {args.output}: {len(manifest['files'])} files, sha256 {manifest['archive_sha256']}")
@@ -169,6 +204,14 @@ def main(argv: list[str] | None = None) -> int:
         if links:
             print(f"{links} of them {'is a link' if links == 1 else 'are links'} to another file. manifest.json in the "
                   "archive says where each points.")
+        twins = sum(1 for entry in manifest["files"] if entry.get("hard_links"))
+        if twins:
+            print(f"{twins} of them {'has' if twins == 1 else 'have'} another name on this disk (a hard link). "
+                  "manifest.json in the archive marks each.")
+        escaped = sum(1 for entry in manifest["skipped"] if entry.get("resolves_to"))
+        if escaped:
+            print(f"{escaped} {'is a link' if escaped == 1 else 'are links'} to a file outside the agent's folders, "
+                  "and what a link points to there is not copied.")
         changed = sum(1 for entry in manifest["files"] if entry.get("changed_while_copied"))
         if changed:
             print(f"{changed} changed while {'it was' if changed == 1 else 'they were'} copied, so a session was still "

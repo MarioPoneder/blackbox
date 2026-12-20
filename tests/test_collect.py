@@ -74,11 +74,11 @@ def test_the_hash_is_of_the_copy_even_when_the_log_grows(home, tmp_path, capsys,
     (PureWindowsPath(r"\\server\share\logs\a.jsonl"), PureWindowsPath(r"C:\Users\dev"), "other/server/share/logs/a.jsonl"),
     (PurePosixPath("/srv/codex/sessions/rollout-1.jsonl"), PurePosixPath("/home/dev"), "other/srv/codex/sessions/rollout-1.jsonl"),
     (PurePosixPath("/home/dev/.codex/sessions/a b/r.jsonl"), PurePosixPath("/home/dev"), "home/.codex/sessions/a b/r.jsonl"),
-    (PurePosixPath("/home/dev/.claude/x" + chr(0xDCFF) + ".jsonl"), PurePosixPath("/home/dev"), "home/.claude/x\\udcff.jsonl"),
+    (PurePosixPath("/home/dev/.claude/x" + chr(0xDCFF) + ".jsonl"), PurePosixPath("/home/dev"), "home/.claude/x%FF.jsonl"),
 ])
 def test_names_inside_the_archive_unpack_on_any_system(path, home, name):
     assert _member(path, home, set()) == name
-    assert ":" not in name and "\\\\" not in name and ".." not in name.split("/")
+    assert ":" not in name and "\\" not in name and ".." not in name.split("/")
 
 
 def test_two_files_never_share_a_name_in_the_archive():
@@ -101,7 +101,7 @@ def test_a_log_outside_home_is_collected_under_other(home, tmp_path, capsys):
 
 
 @pytest.mark.skipif(not POSIX, reason="needs a FIFO, a device, links and POSIX file modes")
-@pytest.mark.parametrize("what", ["fifo", "endless", "not utf-8", "no permission", "link"])
+@pytest.mark.parametrize("what", ["fifo", "endless", "not utf-8", "no permission", "link", "link inside"])
 def test_things_that_are_not_a_plain_log(home, tmp_path, what):
     """On main a FIFO hung the collection, /dev/zero grew the archive without end, and a file name that is not
     UTF-8 ended it with a traceback and half an archive."""
@@ -124,6 +124,8 @@ def test_things_that_are_not_a_plain_log(home, tmp_path, what):
         os.chmod(odd, 0)
         if os.access(odd, os.R_OK):
             pytest.skip("running as a user that file modes do not stop")
+    elif what == "link inside":
+        os.symlink(fx.write(home / ".claude" / "kept" / "moved.jsonl", '{"type":"user","message":{"content":"hi"}}\n'), odd)
     else:
         key = fx.write(home / ".ssh" / "id_ed25519", "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n")
         os.symlink(key, odd)
@@ -137,17 +139,26 @@ def test_things_that_are_not_a_plain_log(home, tmp_path, what):
             assert hashlib.sha256(z.read(entry["archive_path"])).hexdigest() == entry["sha256"]
     copied = {e["archive_path"].rsplit("/", 1)[-1]: e for e in manifest["files"]}
     assert f"{fx.SID}.jsonl" in copied, "the honest log is in the archive whatever lies beside it"
-    if what in ("fifo", "endless", "no permission"):
+    if what in ("fifo", "endless", "no permission", "link"):
         assert done.returncode == 2 and manifest["complete"] is False
         [skipped] = manifest["skipped"]
-        assert skipped["original"].endswith(OTHER)
-        assert skipped["reason"] == ("PermissionError" if what == "no permission" else "it is not a regular file")
+        assert skipped["original"].endswith(OTHER) and OTHER not in copied
+        assert skipped["reason"] == {"no permission": "PermissionError", "fifo": "it is not a regular file"}.get(
+            what, "a link to a file outside the agent's folders")
         assert "1 files were not copied" in done.stdout.decode()
+        if what == "link":
+            # On main and in the first version of this the key was copied into the archive as a log, with exit 0.
+            assert skipped["link_to"] == str(key) and skipped["resolves_to"] == "~/.ssh/id_ed25519"
+            assert "outside the agent's folders" in done.stdout.decode()
+            with zipfile.ZipFile(archive) as z:
+                assert not any(b"OPENSSH PRIVATE KEY" in z.read(n) for n in z.namelist() if n != "manifest.json")
     elif what == "not utf-8":
         assert done.returncode == 0 and manifest["complete"] is True
-        assert "bbbb\\udcff\\udcfe.jsonl" in copied
+        assert "bbbb%FF%FE.jsonl" in copied
+        assert copied["bbbb%FF%FE.jsonl"]["original"] == "~/.claude/projects/-x/bbbb\udcff\udcfe.jsonl", \
+            "the manifest names the file as it is on disk"
     else:
-        assert done.returncode == 0 and copied[OTHER]["link_to"] == "~/.ssh/id_ed25519"
+        assert done.returncode == 0 and copied[OTHER]["link_to"].endswith("moved.jsonl")
         assert "is a link to another file" in done.stdout.decode()
 
 
@@ -225,8 +236,10 @@ def test_the_manifest_is_trusted_for_one_thing_only(tmp_path):
     assert logged_home(other) == "", "only the home/ folder of an unpacked archive has a manifest beside it"
 
 
-def test_collect_then_scan_the_unpacked_copy(home, tmp_path, capsys):
+def test_collect_then_scan_the_unpacked_copy(tmp_path, capsys):
     """The whole way round on one machine. The manifest carries the home folder, so the copy reads like the original."""
+    home = tmp_path / "Users" / "dev"       # where a home is: the manifest's word is taken only for such a folder
+    home.mkdir(parents=True)
     fx.claude_incident(home)
     fx.codex_code_mode(home)
     archive = tmp_path / "evidence.zip"
@@ -277,16 +290,46 @@ def test_two_names_that_differ_only_by_case_stay_two_files():
 
 
 @pytest.mark.skipif(not POSIX, reason="needs links")
-def test_a_folder_that_is_a_link_is_said(home, tmp_path, capsys):
+@pytest.mark.parametrize("inside", [True, False])
+def test_a_folder_that_is_a_link_is_said_and_followed_only_inside_the_agents_folders(home, tmp_path, capsys, inside):
     fx.claude_clean(home)
-    outside = tmp_path / "outside" / "chats"
+    outside = (home / ".gemini" / "kept" if inside else tmp_path / "outside") / "chats"
     outside.mkdir(parents=True)
     fx.write(outside / "session-2026-12-06T08-00-aaaa1111.json", json.dumps({"sessionId": "aaaa1111", "messages": []}))
     (home / ".gemini" / "tmp").mkdir(parents=True)
     os.symlink(outside.parent, home / ".gemini" / "tmp" / "proj")
     code, manifest, _ = collected(capsys, home, tmp_path / "e.zip")
-    [entry] = [e for e in manifest["files"] if "gemini" in e["original"]]
-    assert entry.get("link_to") and "outside" in entry["link_to"]
+    [entry] = [e for e in manifest["files" if inside else "skipped"] if "gemini" in e["original"]]
+    assert entry["link_to"].endswith("kept" if inside else "outside") or "chats" in entry["link_to"]
+    assert code == (0 if inside else 2) and ("archive_path" in entry) is inside
+
+
+@pytest.mark.skipif(not POSIX, reason="needs links")
+def test_a_log_folder_that_is_itself_a_link_is_the_agents_folder(home, tmp_path, capsys):
+    """~/.claude kept on another disk and linked from home is where the agent writes: its logs are copied."""
+    real = tmp_path / "disk" / "claude"
+    fx.claude_clean(real.parent)
+    (real.parent / ".claude").rename(real)
+    os.symlink(real, home / ".claude")
+    code, manifest, _ = collected(capsys, home, tmp_path / "e.zip")
+    assert code == 0 and manifest["skipped"] == [] and len(manifest["files"]) >= 1
+    assert all(e["link_to"] for e in manifest["files"])
+
+
+@pytest.mark.skipif(not POSIX, reason="needs hard links")
+def test_a_file_with_another_name_is_copied_and_marked(home, tmp_path, capsys):
+    fx.claude_clean(home)
+    key = fx.write(home / ".ssh" / "id_ed25519", "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n")
+    folder = home / ".claude" / "projects" / "-x"
+    folder.mkdir(parents=True)
+    try:
+        os.link(key, folder / OTHER)
+    except OSError:
+        pytest.skip("this file system has no hard links")
+    code, manifest, out = collected(capsys, home, tmp_path / "e.zip")
+    marked = [e for e in manifest["files"] if e.get("hard_links")]
+    assert [e["original"].rsplit("/", 1)[-1] for e in marked] == [OTHER] and marked[0]["hard_links"] == 2
+    assert "has another name on this disk (a hard link)" in out
 
 
 @pytest.mark.skipif(not POSIX, reason="needs links")
@@ -332,6 +375,8 @@ def test_a_failed_run_takes_away_its_own_file_and_nothing_else(home, tmp_path, c
 
 def test_a_gemini_session_keeps_its_project_in_the_copy(home, tmp_path, capsys):
     """Gemini names a session's folder in ~/.gemini/projects.json. Left out of the archive, the copy said "unknown"."""
+    home = home.parent / "Users" / "dev"
+    home.mkdir(parents=True)
     fx.gemini_session(home)
     archive = tmp_path / "evidence.zip"
     code, manifest, _ = collected(capsys, home, archive)
@@ -340,3 +385,120 @@ def test_a_gemini_session_keeps_its_project_in_the_copy(home, tmp_path, capsys):
         z.extractall(tmp_path / "case")
     assert main(["scan", "--home", str(tmp_path / "case" / "home"), "--since", "all", "--verbose"]) == 0
     assert "Project: `~/code/notes`" in capsys.readouterr().out
+
+
+# What a review of the archive found
+
+@pytest.mark.skipif(not POSIX or not hasattr(os, "fork"), reason="needs a limit on the size of a file")
+def test_an_archive_that_cannot_be_written_is_not_kept(home, tmp_path):
+    """With the disk full, or past a limit, every log was noted as "not copied", the manifest could not be written
+    either, and "Wrote evidence.zip" was printed over a file that was no archive."""
+    import random
+    fx.claude_clean(home)
+    noise = random.Random(7).randbytes(3_000_000).hex()        # does not shrink below the limit when compressed
+    fx.jsonl(home / ".claude" / "projects" / "-big" / OTHER, [{"type": "user", "message": {"content": noise}}])
+    archive = tmp_path / "evidence.zip"
+    code = ("import resource, sys\n"
+            "resource.setrlimit(resource.RLIMIT_FSIZE, (1_000_000, 1_000_000))\n"
+            "from blackbox.cli import main\n"
+            "sys.exit(main(sys.argv[1:]))\n")
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).parents[1] / "src"), PYTHONIOENCODING="utf-8")
+    done = subprocess.run([sys.executable, "-c", code, "collect", "--since", "all", "--home", str(home), "-o", str(archive)],
+                          env=env, capture_output=True, timeout=120)
+    assert done.returncode == 2, done
+    assert b"Nothing was kept" in done.stderr and b"Wrote" not in done.stdout and b"Traceback" not in done.stderr
+    assert not archive.exists()
+
+
+def test_an_error_of_the_archive_is_not_a_log_that_could_not_be_read(home, tmp_path, capsys, monkeypatch):
+    fx.claude_incident(home)
+
+    class Full(zipfile.ZipFile):
+        def open(self, *args, **kwargs):
+            raise OSError(28, "No space left on device")
+    monkeypatch.setattr(collect_module.zipfile, "ZipFile", Full)
+    archive = tmp_path / "evidence.zip"
+    with pytest.raises(SystemExit) as stop:
+        main(["collect", "--home", str(home), "--since", "all", "-o", str(archive)])
+    captured = capsys.readouterr()
+    assert stop.value.code == 2 and not archive.exists()
+    assert "Nothing was kept" in captured.err and "Wrote" not in captured.out
+
+
+@pytest.mark.skipif(not POSIX, reason="Windows ends a process without telling it")
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP", "SIGINT"])
+def test_a_run_that_is_told_to_end_leaves_no_half_archive(home, tmp_path, name):
+    import signal
+    import time
+    fx.claude_clean(home)
+    big = home / ".claude" / "projects" / "-big" / OTHER
+    big.parent.mkdir(parents=True)
+    with open(big, "wb") as fh:
+        fh.truncate(6_000_000_000)             # takes no room on disk, and many seconds to read
+    archive = tmp_path / "evidence.zip"
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).parents[1] / "src"), PYTHONIOENCODING="utf-8")
+    run = subprocess.Popen([sys.executable, "-m", "blackbox.cli", "collect", "--since", "all", "--home", str(home),
+                            "-o", str(archive)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        waited = time.monotonic()
+        while not archive.exists() and run.poll() is None and time.monotonic() - waited < 60:
+            time.sleep(0.01)
+        time.sleep(0.3)
+        if run.poll() is not None:
+            pytest.skip("the archive was written before the signal could be sent")
+        run.send_signal(getattr(signal, name))
+        out, err = run.communicate(timeout=60)
+    finally:
+        if run.poll() is None:
+            run.kill()
+    assert run.returncode == 128 + getattr(signal, name), (run.returncode, err)
+    assert not archive.exists() and b"was not kept" in err and b"Traceback" not in err
+
+
+@pytest.mark.parametrize("logged", ["/etc", "/", "/home", "/Users", "/usr/bin", "C:\\", "C:\\Windows\\System32", "",
+                                    "/home/dev/../../etc", "/var/lib", "~", "relative/home/dev", "/home/dev\n/etc"])
+def test_a_manifest_cannot_make_any_folder_look_like_home(tmp_path, capsys, logged):
+    """With "home": "/etc" in a manifest that someone else wrote, a report showed /etc/shadow as ~/shadow."""
+    home = unpacked(tmp_path / "case", "/home/dev", "/home/dev/code/shop", "/")
+    (tmp_path / "case" / "manifest.json").write_text(json.dumps({"tool": "blackbox", "home": logged}), encoding="utf-8")
+    t = fx.Claude("/srv/app").prompt("x").tool("Bash", {"command": "cat /etc/shadow C:\\Windows\\System32\\config\\SAM"}, "ok")
+    fx.jsonl(home / ".claude" / "projects" / "-srv-app" / OTHER, t.rows)
+    assert logged_home(home) == ""
+    assert main(["timeline", "bbbb0000", "--home", str(home)]) == 0
+    out = capsys.readouterr().out
+    assert "cat /etc/shadow C:\\Windows\\System32\\config\\SAM" in out and "~/shadow" not in out
+
+
+@pytest.mark.parametrize("logged", ["/home/dev", "/Users/dev", "/root", "/var/root", "C:\\Users\\dev", "D:/Users/dev",
+                                    "/export/home/dev", "/home/dev/"])
+def test_the_home_of_a_user_is_taken_from_the_manifest(tmp_path, logged):
+    home = unpacked(tmp_path / "case", logged, "/srv/x", "/")
+    assert logged_home(home) == logged
+
+
+def test_a_manifest_in_a_home_that_was_not_named_is_not_read(tmp_path, capsys, monkeypatch):
+    """Only --home asks for a collected archive. A manifest beside the home blackbox reads by default is nothing."""
+    home = unpacked(tmp_path / "case", "/home/dev", "/srv/app", "/")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    assert main(["timeline", "3f2a"]) == 0
+    assert "/home/dev/.aws/credentials" in capsys.readouterr().out
+    assert main(["timeline", "3f2a", "--home", str(home)]) == 0
+    assert "cat ~/.aws/credentials" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("names", [
+    ["cafe\u0301.jsonl", "caf\u00e9.jsonl"], ["A\u030a.jsonl", "\u00c5.jsonl", "\u00e5.jsonl"], ["x%FF.jsonl", "x\udcff.jsonl"],
+    ["a\\b.jsonl", "a_b.jsonl"], ["\ud800.jsonl", "%uD800.jsonl"],
+])
+def test_names_that_one_system_takes_for_the_same_stay_apart(names):
+    import unicodedata
+    taken: set = set()
+    home = PurePosixPath("/home/dev")
+    made = [_member(PurePosixPath("/home/dev/.claude") / name, home, taken) for name in names]
+    keys = {unicodedata.normalize("NFC", name).casefold() for name in made}
+    assert len(keys) == len(names), made
+    for name in made:
+        name.encode("utf-8")                    # no half of a pair
+        assert "\\" not in name, "a backslash is a folder to Windows"

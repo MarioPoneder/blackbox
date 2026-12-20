@@ -64,6 +64,8 @@ The archive holds the raw log files in their original folder layout, and a `mani
 
 Logs are copied whatever their size. A chat database larger than 1 GB is listed in the manifest and not copied.
 
+A link in a log folder is followed only to a file in one of the agents' own folders. A link that points anywhere else, to a key in `~/.ssh` for one, is listed with where it points and not copied, and the run exits with status 2. A log that has a second name on the disk (a hard link) is copied and marked `hard_links` in the manifest. If the archive itself cannot be written, or the run is stopped (Ctrl-C, SIGTERM, SIGHUP), nothing is kept. In the manifest, `original` is the name of the file as it is on disk; `archive_path` is that name made safe to unpack on any system.
+
 To work on a copy, on this machine or another, unpack it and point blackbox at it:
 
 ```bash
@@ -71,7 +73,7 @@ unzip evidence-2026-12-09.zip -d case
 blackbox scan --home case/home --since all
 ```
 
-Paths are still shown as `~` there, on Windows, Linux or macOS, because the manifest beside `case/home` names the home folder the logs came from.
+Paths are still shown as `~` there, on Windows, Linux or macOS, because the manifest beside `case/home` names the home folder the logs came from. The manifest is read only when you pass `--home`, and its word is taken only for a folder that is the home of a user, such as `/home/dev`, `/Users/dev` or `C:\Users\dev`.
 
 The archive is not redacted. It holds everything the agents saw, secrets included. The manifest names your home folder, so take that line out before you publish a manifest on its own.
 

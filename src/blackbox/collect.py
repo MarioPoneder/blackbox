@@ -8,6 +8,7 @@ import os
 import platform
 import re
 import time
+import unicodedata
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,9 +26,27 @@ _UNSAFE = re.compile("[" + re.escape('\\:*?"<>|') + chr(0) + "-" + chr(31) + "]"
 _DEVICE = re.compile(r"^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)", re.IGNORECASE)
 
 
-def collect(refs: list[SessionRef], home: Path, output: Path) -> dict:
-    """Write the archive. Returns the manifest, with the archive's own hash added."""
-    show = PathDisplay(home)
+# Where the agents keep their logs, under home. A link there is followed only to a file in one of these folders.
+AGENT_FOLDERS = (".claude", ".codex", ".gemini", ".cursor", ".config/Cursor", "Library/Application Support/Cursor",
+                 "AppData/Roaming/Cursor")
+_ESCAPED = "a link to a file outside the agent's folders"
+
+
+class ArchiveError(Exception):
+    """The archive could not be written. Nothing a log holds causes this: the disk is full, or a limit was met."""
+
+
+def collect(refs: list[SessionRef], home: Path, output: Path, folders: list[Path] | None = None) -> dict:
+    """Write the archive. Returns the manifest, with the archive's own hash added.
+
+    `folders` are the folders the logs were looked for in. Without them, those of the agents under home, and the
+    folder of each log.
+    """
+    show = _Original(home)
+    own = [home / name for name in AGENT_FOLDERS] if folders is None else list(folders)
+    own += [path.parent for ref in refs for path in ref.paths
+            if not any(path.is_relative_to(folder) for folder in own)]      # a log named by its path
+    own = list(dict.fromkeys(Path(os.path.realpath(folder)) for folder in own))
     files: dict[Path, list[str]] = {}
     for ref in refs:
         for path in ref.paths:
@@ -47,7 +66,7 @@ def collect(refs: list[SessionRef], home: Path, output: Path) -> dict:
     made = os.fstat(fd)
     try:
         with os.fdopen(fd, "wb") as raw, zipfile.ZipFile(raw, "w", zipfile.ZIP_DEFLATED) as archive:
-            _fill(archive, files, home, show, entries, skipped, names)
+            _fill(archive, files, home, show, entries, skipped, names, own)
             manifest = {
                 "tool": "blackbox", "version": __version__,
                 "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -73,17 +92,43 @@ def collect(refs: list[SessionRef], home: Path, output: Path) -> dict:
     return manifest
 
 
-def _fill(archive: zipfile.ZipFile, files: dict[Path, list[str]], home: Path, show: PathDisplay, entries: list,
-          skipped: list, names: set[str]) -> None:
+class _Original:
+    """The name of a file as it is on disk, for the manifest: under home as ~/..., and nothing else changed.
+
+    Not PathDisplay: that is for a report, and takes out what looks like a credential and what a terminal would
+    act on. A manifest that names another file than the one that was copied is not evidence. json.dumps() writes
+    every character that is not plain ASCII as an escape, so any name can be written.
+    """
+
+    def __init__(self, home: Path):
+        self.home = home
+
+    def __call__(self, path: Path | str) -> str:
+        path = Path(path)
+        if path != self.home and path.is_relative_to(self.home):
+            return "~/" + "/".join(path.relative_to(self.home).parts)
+        return str(path)
+
+
+def _fill(archive: zipfile.ZipFile, files: dict[Path, list[str]], home: Path, show: _Original, entries: list,
+          skipped: list, names: set[str], own: list[Path]) -> None:
     for path, sessions in sorted(files.items(), key=lambda item: os.fsencode(item[0])):
         entry, name = {"original": show(path)}, ""
         try:
-            if path.is_symlink():
-                # Copied, because it is what a scan reads. Said, because it is not where the agent wrote it.
-                entry["link_to"] = show(os.readlink(path))
-            elif _through_link(path, home):
-                entry["link_to"] = show(os.path.realpath(path))     # a folder on the way is a link
-            size = path.stat().st_size
+            if path.is_symlink() or _through_link(path, home):
+                # Said, because it is not where the agent wrote it: a link, or a folder on the way that is one.
+                real = Path(os.path.realpath(path))
+                entry["link_to"] = os.readlink(path) if path.is_symlink() else show(real)
+                if not any(real.is_relative_to(folder) for folder in own):
+                    # Not followed. A link is all it takes to put a key or another user's file into the archive,
+                    # under the name of a log, and whoever can write a log folder can write a link.
+                    skipped.append({**entry, "resolves_to": show(real), "reason": _ESCAPED})
+                    continue
+            status = path.stat()
+            size = status.st_size
+            if status.st_nlink > 1:
+                # Copied: it is a file in the log folder. Said: the same file has another name somewhere.
+                entry["hard_links"] = status.st_nlink
             limit = MAX_DATABASE if path.name.split("-")[0].endswith(_DATABASES) else MAX_LOG
             if size > limit:
                 skipped.append({**entry, "bytes": size, "reason": f"larger than {limit // 1_000_000_000} GB"})
@@ -132,15 +177,25 @@ def _member(path: Path, home: Path, taken: set[str]) -> str:
         name = "home/" + path.relative_to(home).as_posix()
     else:
         name = "other/" + re.sub(r"^([A-Za-z]):", r"\1", path.as_posix())       # C:/logs/x becomes other/C/logs/x
-    parts = [_safe(part) for part in name.split("/") if part not in ("", ".", "..")]
-    name = "/".join(parts).encode("utf-8", "backslashreplace").decode("utf-8")
-    # Windows does not tell names apart by case, so two files that differ only by case would unpack as one.
+    # What cannot be written as UTF-8 first, so that the mark put in its place is made safe with the rest of the name.
+    name = _LONE.sub(lambda m: f"%{ord(m.group()) - 0xDC00:02X}" if 0xDC80 <= ord(m.group()) <= 0xDCFF
+                     else f"%u{ord(m.group()):04X}", name)
+    name = "/".join(_safe(part) for part in name.split("/") if part not in ("", ".", ".."))
+    # Windows does not tell names apart by case, and macOS not by how an accent is written (é as one character or
+    # as two), so two such files would unpack as one.
     unique, n = name, 1
-    while unique.casefold() in taken or unique.casefold() == "manifest.json":
+    while _same(unique) in taken or _same(unique) == "manifest.json":
         n += 1
         unique = f"{name}.{n}"
-    taken.add(unique.casefold())
+    taken.add(_same(unique))
     return unique
+
+
+_LONE = re.compile("[\ud800-\udfff]")     # half of a pair: a byte of a name that is not UTF-8, as Python holds it
+
+
+def _same(name: str) -> str:
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name).casefold())
 
 
 def _safe(part: str) -> str:
@@ -173,13 +228,32 @@ def _copy(archive: zipfile.ZipFile, path: Path, name: str, limit: int) -> tuple[
         info.compress_type = zipfile.ZIP_DEFLATED
         info.external_attr = 0o600 << 16
         digest, copied = hashlib.sha256(), 0
-        with archive.open(info, "w", force_zip64=before.st_size > 2_000_000_000) as target:
+        # An error while the archive is written is not a problem with this log: the archive is lost, and the run
+        # ends. Only what reading the log raises makes it a file that was not copied.
+        try:
+            target = archive.open(info, "w", force_zip64=before.st_size > 2_000_000_000)
+        except OSError as exc:
+            raise ArchiveError(type(exc).__name__) from exc
+        try:
             while chunk := source.read(1 << 20):
                 copied += len(chunk)
                 if copied > limit:
                     raise _TooLarge(name)
                 digest.update(chunk)
-                target.write(chunk)
+                try:
+                    target.write(chunk)
+                except OSError as exc:
+                    raise ArchiveError(type(exc).__name__) from exc
+        except BaseException:
+            try:
+                target.close()
+            except OSError:
+                pass
+            raise
+        try:
+            target.close()
+        except OSError as exc:
+            raise ArchiveError(type(exc).__name__) from exc
         after = os.fstat(source.fileno())
     changed = (after.st_size, after.st_mtime) != (before.st_size, before.st_mtime) or copied != before.st_size
     return digest.hexdigest(), copied, before.st_mtime, changed
@@ -199,4 +273,18 @@ def logged_home(home: Path) -> str:
     except (OSError, ValueError, RecursionError):
         return ""
     found = data.get("home") if isinstance(data, dict) and data.get("tool") == "blackbox" else ""
-    return found if isinstance(found, str) and len(found) < 1024 else ""
+    return found if isinstance(found, str) and len(found) < 1024 and _a_home(found) else ""
+
+
+_HOMES = re.compile(r"(?:/(?:[^/\x00-\x1f]+/)*(?:home|Users|users)/[^/\x00-\x1f]+|/root|/var/root|"
+                    r"[A-Za-z]:[\\/](?:[^\\/\x00-\x1f]+[\\/])*(?:Users|Documents and Settings|home)[\\/][^\\/\x00-\x1f]+)"
+                    r"[\\/]?")
+
+
+def _a_home(path: str) -> bool:
+    """True for the home folder of a user: /home/dev, /Users/dev, C:\\Users\\dev, /root.
+
+    The manifest is a file like any other in a folder that someone else filled. With "/etc" or "/" as its home a
+    report would show /etc/shadow as ~/shadow, and a reader would take it for a file of the user's.
+    """
+    return bool(_HOMES.fullmatch(path)) and ".." not in re.split(r"[\\/]", path)
