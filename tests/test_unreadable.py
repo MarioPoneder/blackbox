@@ -302,7 +302,7 @@ def test_read_and_analyse_do_not_raise(home, monkeypatch):
 
     session = sources.parse(ref)
     real = analyse_module.read_command
-    monkeypatch.setattr(analyse_module, "read_command", lambda text: 1 / 0 if text == "pytest -q" else real(text))
+    monkeypatch.setattr(analyse_module, "read_command", lambda text, **kw: 1 / 0 if text == "pytest -q" else real(text, **kw))
     findings = analyse(session)
     assert findings[0].rule == "BB005" and findings[0].severity.value == "critical", "the other events were checked"
     assert session.problems == ["1 event could not be checked against the rules"]

@@ -47,6 +47,7 @@ class Event:
     error: bool = False
     sub: bool = False              # done by a sub-agent
     note: str = ""                 # what a reader should know about how far this event can be trusted
+    shell: str = ""                # the shell that ran a command, as the agent's own record says. Never model input
     seq: int = 0
 
 

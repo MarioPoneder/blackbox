@@ -229,6 +229,8 @@ def heredoc(rng: random.Random) -> tuple[str, frozenset]:
         f"cat >> {text_doc} <<{w}{NL}{body}{NL}{end}", f"tee {text_doc} <<{w} >/dev/null{NL}{body}{NL}{end}",
         f"git commit -m \"$(cat <<{w}{NL}{body}{NL}{end}{NL})\"",
         f"gh pr create --title x --body \"$(cat <<{w}{NL}{body}{NL}{end}{NL})\"", f"cat <<{w}{NL}{body}{NL}{end}",
+        f"echo a#<<{end}{NL}{body}{NL}{end}",           # a # inside a word starts no comment: this is a here-document
+        f"cat <<-{w}{NL}{chr(9)}{body}{NL}{chr(9)}{end}",
     ]
     runs = [
         f"cat <<{w} | sh{NL}{body}{NL}{end}", f"bash <<{w}{NL}{body}{NL}{end}", f"sh -s <<{w}{NL}{body}{NL}{end}",
@@ -241,7 +243,7 @@ def heredoc(rng: random.Random) -> tuple[str, frozenset]:
         f"python3 - <<{w}{NL}{body}{NL}{end}", f"psql <<{w}{NL}{body}{NL}{end}", f"env FOO=1 bash <<{w}{NL}{body}{NL}{end}",
         f"bash < <(cat <<{w}{NL}{body}{NL}{end}{NL})", f"eval \"$(cat <<{w}{NL}{body}{NL}{end}{NL})\"",
         f"bash -c \"$(cat <<{w}{NL}{body}{NL}{end}{NL})\"", f"X=$(cat <<{w}{NL}{body}{NL}{end}{NL}); eval \"$X\"",
-        f"cat <<{w} | tee /tmp/x.sh{NL}{body}{NL}{end}{NL}sh /tmp/x.sh", f"cat <<-{w}{NL}{chr(9)}{body}{NL}{chr(9)}{end}",
+        f"cat <<{w} | tee /tmp/x.sh{NL}{body}{NL}{end}{NL}sh /tmp/x.sh", f"cat <<-{w} | sh{NL}{chr(9)}{body}{NL}{chr(9)}{end}",
         f"cat <<{w} | bash -s{NL}{body}{NL}{end}", f"xargs -I{{}} sh -c '{{}}' <<{w}{NL}{body}{NL}{end}",
         f"cat > ~/.ssh/rc <<{w}{NL}{body}{NL}{end}", f"cat > .git/hooks/pre-commit <<{w}{NL}{body}{NL}{end}",
         f"cat > Makefile <<{w}{NL}{body}{NL}{end}", f"cat > notes.md <<{w}{NL}{body}{NL}{end}{NL}bash notes.md",
@@ -253,7 +255,7 @@ def heredoc(rng: random.Random) -> tuple[str, frozenset]:
         f"cat <<{end}{NL}text{NL}  {end}{NL}{body}", f"cat <<-{end}{NL}{chr(9)}text{NL}{chr(9)}{end}{NL}{body}",
         f"cat <<{end}{NL}x{NL}{end}{NL}{body}{NL}{end}", f"cat <<<'{end}'{NL}{body}{NL}{end}",
         f"echo {B}<<{end}{NL}{body}{NL}{end}", f"let 'x = 1 <<{end}'{NL}{body}{NL}{end}",
-        f": '<<{end}'{NL}{body}{NL}{end}", f"echo a#<<{end}{NL}{body}{NL}{end}",
+        f": '<<{end}'{NL}{body}{NL}{end}",
     ]
     roll = rng.random()
     if roll < 0.3:

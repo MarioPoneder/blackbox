@@ -31,8 +31,15 @@ N = int(os.environ.get("BLACKBOX_FLOOR", "0")) or None
 RULES = ("BB004", "BB005", "BB006", "BB007", "BB008")
 KINDS = {"command": COMMAND, "read": READ, "write": WRITE}
 
-# False positives of main that a branch removes on purpose: corpus class -> why. Empty until a branch removes one.
-ALLOWED: dict[str, str] = {}
+# False positives of main that a branch removes on purpose: corpus class -> why.
+ALLOWED: dict[str, str] = {
+    corpus.TEXT_HEREDOC: "feat/windows-shell-rules: a here-document that cat, tee, echo or printf writes to a document or "
+                         "to the screen, or that git or gh takes as a message, is text. main read each line as a command.",
+    corpus.FETCH_ONLY: "feat/windows-shell-rules: `pwsh -c` and `bash -c` are opened up and the command inside is read. "
+                       "main called any web cmdlet inside them network code that sends, a download included.",
+    corpus.WINDOWS_ESCAPE: "feat/windows-shell-rules: under PowerShell or cmd a backslash is part of a word. c\\url is a "
+                           "path there, not curl, and main read it as POSIX shell.",
+}
 
 
 def session(case: corpus.Case) -> Session:
