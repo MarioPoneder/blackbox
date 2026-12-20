@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -10,7 +11,7 @@ from .analyse import RULES
 from .model import COMMAND, FETCH, MCP, PROMPT, READ, REPLY, SEARCH, SUBAGENT, WRITE, Finding, Session
 from .shell import analyse as read_command
 from .shell import hosts_in, is_local
-from .util import PathDisplay, clip, duration, redact
+from .util import PathDisplay, clip, duration, redact, visible
 
 
 class Clock:
@@ -35,9 +36,9 @@ def stats(session: Session) -> dict:
     hosts: Counter = Counter()
     for e in session.events:
         if e.kind == COMMAND:
-            hosts.update(h for h in read_command(e.text).hosts if not is_local(h))
+            hosts.update(redact(h) for h in read_command(e.text).hosts if not is_local(h))
         elif e.kind in (FETCH, MCP):
-            hosts.update(h for h in hosts_in(e.text) if not is_local(h))
+            hosts.update(redact(h) for h in hosts_in(e.text) if not is_local(h))
     return {
         "prompts": session.count(PROMPT),
         "commands": session.count(COMMAND),
@@ -51,11 +52,36 @@ def stats(session: Session) -> dict:
     }
 
 
+def _id(session: Session, width: int = 8) -> str:
+    """A session ID comes from a file name or from inside the log, so it is shown like any other log text."""
+    return visible(redact("".join(session.id.split()))[:width])    # cut first, so that no <U+XXXX> is left half shown
+
+
+def _typed_id(session: Session) -> str:
+    """The short ID for a command the reader is told to run, or nothing when the ID could not be typed as shown."""
+    short = _id(session)
+    return short if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", short) and session.id.startswith(short) else ""
+
+
+def code(text: str) -> str:
+    """A Markdown code span that the text cannot close.
+
+    Everything a report quotes from a log goes inside one. Nothing in a code span is read as Markdown or HTML,
+    so a command cannot add a link, an image, a mention or a heading to the report. The fence is one backtick
+    longer than the longest run of backticks in the text.
+    """
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * (longest + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") or (text.startswith(" ") and text.strip()) else ""
+    return f"{fence}{pad}{text}{pad}{fence}" if text else "``"
+
+
 def _plural(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
 
-def _stat_line(session: Session) -> str:
+def _stat_line(session: Session, quote=str) -> str:
+    """`quote` wraps the one part that is log text, the MCP server names. The Markdown report passes code()."""
     s = stats(session)
     parts = [_plural(s["prompts"], "prompt"), _plural(s["commands"], "command"),
              _plural(s["files_read"], "file") + " read", f"{s['files_written']} written"]
@@ -63,7 +89,7 @@ def _stat_line(session: Session) -> str:
         parts.append(f"{s['web']} web")
     if s["mcp_calls"]:
         servers = sorted({k.split(":")[0] for k in s["mcp_tools"]})
-        parts.append(f"{_plural(s['mcp_calls'], 'MCP call')} ({', '.join(servers)})")
+        parts.append(f"{_plural(s['mcp_calls'], 'MCP call')} ({', '.join(quote(name) for name in servers)})")
     if s["hosts"]:
         parts.append(_plural(len(s["hosts"]), "remote host"))
     return " · ".join(parts)
@@ -78,7 +104,7 @@ def _header(session: Session, clock: Clock, show: PathDisplay) -> str:
     when = clock.day(session.start)
     if session.clock == "file":
         when += " (file time)"
-    bits = [f"{session.agent:<11}", session.id[:8], when, duration(session.start, session.end),
+    bits = [f"{session.agent:<11}", _id(session), when, duration(session.start, session.end),
             show(session.cwd) if session.cwd else ""]
     return "  ".join(b for b in bits if b)
 
@@ -97,7 +123,7 @@ def render_text(results: list[tuple[Session, list[Finding]]], clock: Clock, show
             times = f" ({f.count} times)" if f.count > 1 else ""
             out.append(f"  {f.severity.value.upper():<9} {clock.time(f.ts)}  {show.text(clip(f.title, 150))}{times}")
         if len(findings) > 4:
-            out.append(f"  ... {len(findings) - 4} more: blackbox scan {session.id[:8]} --verbose")
+            out.append(f"  ... {len(findings) - 4} more: blackbox scan {_typed_id(session)} --verbose".replace("  --", " --"))
         out.append("")
     if quiet:
         out.append(f"{_plural(quiet, 'session')} with no findings. `blackbox list` shows them.")
@@ -113,18 +139,19 @@ def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, 
            f"Times are {'UTC' if clock.utc else 'local'}.", ""]
     for session, findings in results:
         s = stats(session)
-        out += [f"## {session.agent} {session.id[:8]}", "",
-                f"- Session: `{session.id}`",
+        out += [f"## {session.agent} {code(_id(session))}", "",
+                f"- Session: {code(_id(session, 80))}",
                 f"- When: {clock.day(session.start)} to {clock.time(session.end)} ({duration(session.start, session.end) or 'unknown length'})"
                 + (". The log has no times, so this is the file's time" if session.clock == "file" else ""),
-                f"- Project: `{show(session.cwd) or 'unknown'}`"]
+                f"- Project: {code(show(session.cwd)) if session.cwd else 'unknown'}"]
         if session.model or session.version:
-            out.append(f"- Model and version: {clip(session.model, 60) or 'unknown'}, {clip(session.version, 30) or 'unknown'}")
+            out.append(f"- Model and version: {code(clip(session.model, 60)) if session.model else 'unknown'}, "
+                       f"{code(clip(session.version, 30)) if session.version else 'unknown'}")
         if session.approval or session.sandbox:
-            out.append(f"- Approval mode: {clip(session.approval, 40) or 'not logged'}. "
-                       f"Sandbox: {clip(session.sandbox, 40) or 'not logged'}")
-        out.append(f"- Activity: {_stat_line(session)}")
-        out.append("- Log: " + ", ".join(f"`{show(p)}`" for p in session.paths[:3])
+            out.append(f"- Approval mode: {code(clip(session.approval, 40)) if session.approval else 'not logged'}. "
+                       f"Sandbox: {code(clip(session.sandbox, 40)) if session.sandbox else 'not logged'}")
+        out.append(f"- Activity: {_stat_line(session, code)}")
+        out.append("- Log: " + ", ".join(code(show(p)) for p in session.paths[:3])
                    + (f" and {len(session.paths) - 3} more" if len(session.paths) > 3 else ""))
         if session.skipped_lines:
             out.append(f"- Lines skipped because they could not be read: {session.skipped_lines}")
@@ -134,26 +161,28 @@ def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, 
             for f in findings:
                 times = f" ({f.count} times, first shown)" if f.count > 1 else ""
                 out.append(f"- **{f.severity.value.upper()}** {f.rule} at {clock.time(f.ts, True)}: "
-                           f"{show.text(clip(f.title, 300))}{times}")
+                           f"{code(show.text(clip(f.title, 300)))}{times}")
                 if f.evidence:
-                    out.append(f"  - Evidence: `{show.text(f.evidence)}`")
+                    out.append(f"  - Evidence: {code(show.text(clip(f.evidence, 200)))}")
             out.append("")
         else:
             out += ["No findings.", ""]
         if s["hosts"]:
-            out += ["### Remote hosts", ""] + [f"- {h} ({n})" for h, n in s["hosts"].items()] + [""]
+            out += ["### Remote hosts", ""] + [f"- {code(clip(h, 120))} ({n})" for h, n in s["hosts"].items()] + [""]
         if s["mcp_tools"]:
-            out += ["### MCP tools called", ""] + [f"- {t} ({n})" for t, n in s["mcp_tools"].items()] + [""]
+            out += ["### MCP tools called", ""] + [f"- {code(t)} ({n})" for t, n in s["mcp_tools"].items()] + [""]
         written = sorted({p for e in session.events if e.kind == WRITE for p in e.paths})
         if written:
-            out += ["### Files written", ""] + [f"- `{show(p)}`" for p in written[:40]]
+            out += ["### Files written", ""] + [f"- {code(show(p))}" for p in written[:40]]
             out += [f"- and {len(written) - 40} more"] if len(written) > 40 else []
             out.append("")
         commands = [e for e in session.events if e.kind == COMMAND]
         if commands:
             out += ["### Commands", ""]
-            out += [f"- {clock.time(e.ts, True)} `{show.text(clip(e.text, 160))}`" for e in commands[:60]]
-            out += [f"- and {len(commands) - 60} more: `blackbox timeline {session.id[:8]}`"] if len(commands) > 60 else []
+            out += [f"- {clock.time(e.ts, True)} {code(show.text(clip(e.text, 160)))}" for e in commands[:60]]
+            if len(commands) > 60:
+                short = _typed_id(session)
+                out.append(f"- and {len(commands) - 60} more" + (f": {code('blackbox timeline ' + short)}" if short else ""))
             out.append("")
     used = sorted({f.rule for f in everything})
     if used:
@@ -165,18 +194,21 @@ def to_dict(results: list[tuple[Session, list[Finding]]], clock: Clock, show: Pa
     return {
         "tool": "blackbox", "version": __version__,
         "sessions": [{
-            "agent": s.agent, "id": s.id, "project": show(s.cwd), "model": s.model, "agent_version": s.version,
-            "approval": s.approval, "sandbox": s.sandbox, "clock": s.clock,
+            "agent": s.agent, "id": redact(s.id), "project": show(s.cwd), "model": redact(s.model),
+            "agent_version": redact(s.version), "approval": redact(s.approval), "sandbox": redact(s.sandbox), "clock": s.clock,
             "start": clock.iso(s.start), "end": clock.iso(s.end),
             "logs": [show(p) for p in s.paths], "skipped_lines": s.skipped_lines,
             "stats": stats(s),
             "findings": [{"rule": f.rule, "severity": f.severity.value, "time": clock.iso(f.ts),
-                          "title": show.text(redact(f.title)), "evidence": show.text(f.evidence), "count": f.count,
+                          "title": show.text(redact(f.title)), "evidence": show.text(redact(f.evidence)),
+                          "count": f.count,
                           "event": f.seq} for f in fs],
-            "events": [{"n": e.seq, "time": clock.iso(e.ts), "kind": e.kind, "tool": e.tool,
-                        **({"server": e.server} if e.server else {}), **({"subagent": True} if e.sub else {}),
+            "events": [{"n": e.seq, "time": clock.iso(e.ts), "kind": e.kind, "tool": redact(e.tool),
+                        **({"server": redact(e.server)} if e.server else {}), **({"subagent": True} if e.sub else {}),
                         **({"error": True} if e.error else {}),
-                        "text": show.text(redact(e.text[:2000]))} for e in s.events if e.kind != REPLY],
+                        # Redact the whole text, then cut: a token that crosses a cut is not left half shown, and a
+                        # long key replaced by its label cannot pull text from past an earlier cut into view.
+                        "text": show.text(redact(e.text)[:2000])} for e in s.events if e.kind != REPLY],
         } for s, fs in results],
     }
 
@@ -188,7 +220,7 @@ def render_list(sessions: list[Session], clock: Clock, show: PathDisplay) -> str
     for s in sessions:
         st = stats(s)
         actions = st["commands"] + st["mcp_calls"] + st["web"]
-        out.append(f"{s.agent:<11}  {s.id[:8]}  {clock.day(s.start):<16}  {duration(s.start, s.end):>8}  "
+        out.append(f"{s.agent:<11}  {_id(s):<8}  {clock.day(s.start):<16}  {duration(s.start, s.end):>8}  "
                    f"{_plural(st['prompts'], 'prompt'):>11}  {_plural(actions, 'action'):>12}  "
                    f"{show(s.cwd) if s.cwd else ''}".rstrip())
     return "\n".join(out) + "\n"
@@ -230,6 +262,6 @@ def render_timeline(session: Session, findings: list[Finding], clock: Clock, sho
         for f in marks:
             out.append(f"{'':8}  {'!':<8} {f.severity.value.upper()} {f.rule} {show.text(clip(f.title, 200))}")
             if f.evidence and verbose:
-                out.append(f"{'':8}  {'':8} evidence: {show.text(f.evidence)}")
+                out.append(f"{'':8}  {'':8} evidence: {show.text(clip(f.evidence, 200))}")
     flush()
     return "\n".join(out) + "\n"

@@ -16,13 +16,6 @@ from blackbox.model import COMMAND, FETCH, MCP, PROMPT, READ, SEARCH, WRITE  # n
 from blackbox.util import redact  # noqa: E402
 
 
-@pytest.fixture
-def home(tmp_path: Path) -> Path:
-    h = tmp_path / "home"
-    h.mkdir()
-    return h
-
-
 def load(home: Path, agent: str, prefix: str = ""):
     refs = [r for r in sources.discover(home, {}, [agent]) if r.id.startswith(prefix)]
     assert len(refs) == 1, refs
