@@ -54,7 +54,13 @@ def stats(session: Session) -> dict:
 
 def _id(session: Session, width: int = 8) -> str:
     """A session ID comes from a file name or from inside the log, so it is shown like any other log text."""
-    return visible(redact("".join(session.id.split())))[:width]
+    return visible(redact("".join(session.id.split()))[:width])    # cut first, so that no <U+XXXX> is left half shown
+
+
+def _typed_id(session: Session) -> str:
+    """The short ID for a command the reader is told to run, or nothing when the ID could not be typed as shown."""
+    short = _id(session)
+    return short if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", short) and session.id.startswith(short) else ""
 
 
 def code(text: str) -> str:
@@ -117,7 +123,7 @@ def render_text(results: list[tuple[Session, list[Finding]]], clock: Clock, show
             times = f" ({f.count} times)" if f.count > 1 else ""
             out.append(f"  {f.severity.value.upper():<9} {clock.time(f.ts)}  {show.text(clip(f.title, 150))}{times}")
         if len(findings) > 4:
-            out.append(f"  ... {len(findings) - 4} more: blackbox scan {_id(session)} --verbose")
+            out.append(f"  ... {len(findings) - 4} more: blackbox scan {_typed_id(session)} --verbose".replace("  --", " --"))
         out.append("")
     if quiet:
         out.append(f"{_plural(quiet, 'session')} with no findings. `blackbox list` shows them.")
@@ -174,7 +180,9 @@ def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, 
         if commands:
             out += ["### Commands", ""]
             out += [f"- {clock.time(e.ts, True)} {code(show.text(clip(e.text, 160)))}" for e in commands[:60]]
-            out += [f"- and {len(commands) - 60} more: {code('blackbox timeline ' + _id(session))}"] if len(commands) > 60 else []
+            if len(commands) > 60:
+                short = _typed_id(session)
+                out.append(f"- and {len(commands) - 60} more" + (f": {code('blackbox timeline ' + short)}" if short else ""))
             out.append("")
     used = sorted({f.rule for f in everything})
     if used:
