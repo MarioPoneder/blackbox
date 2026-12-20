@@ -128,7 +128,7 @@ def _home_pattern(home: str) -> re.Pattern | None:
     if home.startswith(("\\\\", "//")):  # a home on a network share
         return re.compile(r"(?<![\w.~\\/-])" + _NOT_A_HOST + r"[\\/]{2,}" + _SEP.join(map(re.escape, parts)) + _NAME_END,
                           re.IGNORECASE)
-    return re.compile(r"(?<![\w.~/-])" + _NOT_A_HOST + "/+" + "/+".join(map(re.escape, parts)) + _NAME_END)
+    return re.compile(_NOT_A_HOST + "/+" + "/+".join(map(re.escape, parts)) + _NAME_END)
 
 
 def _path_key(path: str) -> tuple[str, bool]:
@@ -155,6 +155,8 @@ class PathDisplay:
     def __init__(self, home: Path | str):
         self.home = str(home)
         self._rx = _home_pattern(self.home)
+        # Windows and share patterns say themselves where a path may start. A POSIX one is checked match by match.
+        self._anchored = bool(self._rx and self._rx.flags & re.IGNORECASE)
 
     def __call__(self, p: Path | str) -> str:
         """One path. Under home it is shown the same way on every system: ~/code/shop."""
@@ -167,4 +169,19 @@ class PathDisplay:
 
         The text is expected to have been through clip() or visible() already.
         """
-        return self._rx.sub("~", s) if self._rx else s
+        if not self._rx:
+            return s
+        return self._rx.sub("~", s) if self._anchored else self._rx.sub(lambda m: self._home_or_tail(s, m), s)
+
+    @staticmethod
+    def _home_or_tail(s: str, m: re.Match) -> str:
+        """The home folder is hidden wherever a path starts, also glued to a flag (-I/home/dev/include) or after a
+        literal \\n. Only the tail of a longer path (/srv/home/dev) or of a relative one (./home/dev) is left alone.
+
+        Each match walks back over its own run of name characters, so the whole text is read once.
+        """
+        i = m.start()
+        while i and (s[i - 1].isalnum() or s[i - 1] in "_.~-"):
+            i -= 1
+        tail = (i and s[i - 1] == "/") or s[i] in ".~"
+        return m.group(0) if tail else "~"

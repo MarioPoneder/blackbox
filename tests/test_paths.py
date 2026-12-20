@@ -159,3 +159,33 @@ def test_home_in_another_spelling_never_reaches_a_report(home, capsys):
         out += capsys.readouterr().out
     assert "~/code/shop" in out
     assert str(home).lower() not in out.lower() and str(home).replace("\\", "\\\\").lower() not in out.lower()
+
+
+@pytest.mark.parametrize("text, shown", [
+    ("gcc -I/Users/dev/include a.c", "gcc -I~/include a.c"),
+    ("tar -C/Users/dev/code -xf a.tar", "tar -C~/code -xf a.tar"),
+    ("docker run -v/Users/dev/code:/src img", "docker run -v~/code:/src img"),
+    (r'{"text":"paths:\n/Users/dev/notes.txt"}', r'{"text":"paths:\n~/notes.txt"}'),
+    ("--prefix=/Users/dev/.local", "--prefix=~/.local"),
+    ("ls /Users/devon/code -I/Users/devon/include", "ls /Users/devon/code -I/Users/devon/include"),
+    ("ls /srv/Users/dev/x ./Users/dev/x ~/Users/dev/x", "ls /srv/Users/dev/x ./Users/dev/x ~/Users/dev/x"),
+])
+def test_a_home_glued_to_a_flag_or_an_escape_is_hidden(text, shown):
+    """main replaced the home folder wherever it stood. A flag or a literal \\n in front of it must not show it again."""
+    assert PathDisplay("/Users/dev").text(text) == shown
+
+
+def test_a_long_run_of_home_folders_is_read_once():
+    import time
+    show, start = PathDisplay("/Users/dev"), time.perf_counter()
+    assert show.text("x" * 200_000 + "/Users/dev/a " * 20_000).count("/Users/dev") == 0
+    assert time.perf_counter() - start < 2
+
+
+def test_a_glued_home_never_reaches_a_report(home, capsys):
+    t = fx.Claude(str(home / "code" / "shop"))
+    t.prompt("build").tool("Bash", {"command": f"gcc -I{home}/include a.c && tar -C{home}/code -xf a.tar"})
+    t.tool("Bash", {"command": f"docker run -v{home}/code:/src img"})
+    fx.jsonl(home / ".claude" / "projects" / "-code-shop" / f"{fx.SID}.jsonl", t.rows)
+    assert main(["scan", "--home", str(home), "--since", "all", "--format", "json"]) == 0
+    assert str(home) not in capsys.readouterr().out
