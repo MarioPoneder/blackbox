@@ -7,12 +7,17 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+# Words that end in "sk", less the "sk": task, risk, disk, desk, mask, flask, whisk and the like.
+_SK_WORDS = ("ta", "ri", "di", "de", "ma", "du", "hu", "tu", "mu", "ru", "ba", "ca", "ki", "fla", "whi", "bri", "fri", "kio")
+
 # Token shapes that are a credential wherever they appear. Name first, so a report can say which kind.
 SECRET_SHAPES: list[tuple[str, re.Pattern]] = [
-    # Not inside a longer word: task-..., risk-... and disk-... followed by a long name with hyphens are not keys.
-    ("Anthropic API key", re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}")),
-    # sk-or-v1-<64 hex>, sk-None-..., sk-<32 hex> and keys with hyphens are keys too, as main took them.
-    ("OpenAI API key", re.compile(r"(?<![A-Za-z0-9_-])sk-(?!ant-)[A-Za-z0-9_-]{32,}")),
+    # A key is a key after any character: KEY_sk-..., -usk-..., %22sk-..., \\nsk-... and prefixsk-... were missed when a
+    # letter, a digit, _ or - before it ruled it out.
+    ("Anthropic API key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")),
+    # sk-or-v1-<64 hex>, sk-None-..., sk-<32 hex> and keys with hyphens are keys too, as main took them. Not the end
+    # of a word that ends in "sk": task-..., risk-... and disk-... followed by a long name with hyphens are not keys.
+    ("OpenAI API key", re.compile(r"(?i:" + "".join(f"(?<!{w})" for w in _SK_WORDS) + r"(?<!\ba))sk-(?!ant-)[A-Za-z0-9_-]{32,}")),
     ("GitHub token", re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})")),
     ("Slack token", re.compile(r"xox[abprs]-[A-Za-z0-9-]{16,}")),
     ("AWS access key ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),

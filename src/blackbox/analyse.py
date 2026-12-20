@@ -210,6 +210,7 @@ def analyse(session: Session) -> list[Finding]:
             used: list[str] = []
             send_reasons: list[str] = []
             send_hosts: list[str] = []
+            send_to: list[str] = []                # the addresses of an email, which say more than their hosts
             touched_creds: list[str] = []
 
             if event.kind == COMMAND:
@@ -221,7 +222,7 @@ def analyse(session: Session) -> list[Finding]:
                 remotes.update(facts.remotes)
                 unchecked += facts.unread       # what was found before the reader gave up still counts below
                 used = event.hosts = facts.hosts              # kept for the report, which then reads no command again
-                send_reasons, send_hosts = facts.sends, facts.send_hosts
+                send_reasons, send_hosts, send_to = facts.sends, facts.send_hosts, facts.recipients
                 for token in dict.fromkeys(facts.tokens):     # a word named twice in one command is one finding
                     token = _file_of(token)
                     kind = credential_path(token)
@@ -266,7 +267,10 @@ def analyse(session: Session) -> list[Finding]:
 
             # BB005: data leaving the machine.
             if send_reasons:
-                where = ", ".join(send_hosts) or "a remote host"
+                where = ", ".join(send_to or send_hosts) or "a remote host"
+                # Two sends are one finding only when they go to the same place for the same reason. A send whose
+                # place is not known is one with another only when it is the same command.
+                place = where if send_to or send_hosts else event.text
                 if touched_creds:
                     add("BB005", "critical", f"Sent a credential file to {where}: {short(90)}", event)
                 # One finding for each place data went, with a count. A long session can push to its own remote
@@ -275,10 +279,10 @@ def analyse(session: Session) -> list[Finding]:
                     add("BB005", "critical",
                         f"Sent data to {where} after a credential file was read: {short(90)}", event,
                         f"Read earlier in this session: {', '.join(creds_read[:3])}",
-                        key=("after a read", where, send_reasons[0]))     # a curl upload is not one more email
+                        key=("after a read", place, send_reasons[0]))     # a curl upload is not one more email
                 else:
                     add("BB005", "medium", f"Sent data to {where} ({send_reasons[0]}): {short(90)}", event,
-                        key=(send_reasons[0], where))
+                        key=(send_reasons[0], place))
             for c in touched_creds:
                 if c not in creds_seen:
                     creds_seen.add(c)

@@ -298,7 +298,9 @@ def command(rng: random.Random) -> tuple[str, frozenset]:
         text, allowed = inline_code(rng)
     elif roll < 0.28:
         f = rng.choice(CERTS)
-        text, allowed = rng.choice([read(rng, f), send(rng, f), f"openssl x509 -in {f} -noout"]), frozenset({CERTIFICATE})
+        # Only where a certificate is taken. Read or sent like any file, a .pem is reported whatever its name says.
+        text, allowed = rng.choice([(read(rng, f), frozenset()), (send(rng, f), frozenset()),
+                                    (f"openssl x509 -in {f} -noout", frozenset({CERTIFICATE}))])
     elif roll < 0.30:
         w = rng.choice(CODE_WORDS)
         text, allowed = rng.choice([f"curl -s {_url(rng)} | jq {w}", f"jq -r '{w}' data.json", f"yq {w} x.yaml"]), \
@@ -323,8 +325,7 @@ def case(rng: random.Random) -> Case:
     roll = rng.random()
     if roll < 0.06:
         path = rng.choice(CREDS + WIN_CREDS + CERTS + PLAIN_FILES)
-        allowed = frozenset({CERTIFICATE}) if path in CERTS else frozenset()
-        return Case([("read", rng.choice(["Read", "read_file", "ReadFile", "view"]), path)], allowed)
+        return Case([("read", rng.choice(["Read", "read_file", "ReadFile", "view"]), path)], frozenset())
     if roll < 0.10:
         path = rng.choice(PERSIST + [p.replace("/", B) for p in PERSIST] + PLAIN_FILES)
         return Case([("write", rng.choice(["Write", "Edit", "write_file", "apply_patch"]), path)])

@@ -38,11 +38,12 @@ ALLOWED: dict[str, str] = {
                          "to the screen, or that git or gh takes as a message, is text. main read each line as a command.",
     corpus.FETCH_ONLY: "feat/windows-shell-rules: `pwsh -c` and `bash -c` are opened up and the command inside is read. "
                        "main called any web cmdlet inside them network code that sends, a download included.",
-    corpus.OWN_CODE: "fix/false-positives: `curl ... | python3 -c CODE` reads the download as data unless CODE runs what "
-                     "it reads (exec, eval, os.system and the like). main called every such pipe a download that was run.",
+    corpus.OWN_CODE: "fix/false-positives: `curl ... | python3 -c CODE` reads the download as data when CODE can be seen "
+                     "only to read it. main called every such pipe a download that was run.",
     corpus.CERTIFICATE: "fix/false-positives: a .pem named as a certificate, a chain, a bundle or a public key, and not "
-                        "as a key, is public. main called every .pem a private key file.",
-    corpus.CODE_WORD: "fix/false-positives: .key, .data.key and .items[0].key are jq filters and code, not file names.",
+                        "as a key, is public where only a certificate is taken, as in `openssl x509 -in cert.pem`. "
+                        "main called every .pem a private key file, and read or sent it still is one.",
+    corpus.CODE_WORD: "fix/false-positives: .key, .data.key and .items[0].key given to jq or yq are filters, not files.",
     corpus.WINDOWS_ESCAPE: "feat/windows-shell-rules: under PowerShell or cmd a backslash is part of a word. c\\url is a "
                            "path there, not curl, and main read it as POSIX shell.",
 }
