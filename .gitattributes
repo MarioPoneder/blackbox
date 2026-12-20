@@ -1,0 +1,4 @@
+# One line ending everywhere. The tests read these files, and a checkout on Windows must not differ from one on Linux.
+* text=auto eol=lf
+*.png binary
+*.zip binary

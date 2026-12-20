@@ -186,7 +186,10 @@ def test_a_hint_names_a_session_only_when_its_id_can_be_typed(home, capsys):
     assert "more: blackbox scan 3f2a91c0 --verbose" in out["scan"]
     assert "more: `blackbox timeline 3f2a91c0`" in out["verbose"]
 
-    (home / ".claude" / "projects" / "-p" / f"{fx.SID}.jsonl").rename(home / ".claude" / "projects" / "-p" / f"3f2a{ESC}[2K{RLO}.jsonl")
+    try:
+        (home / ".claude" / "projects" / "-p" / f"{fx.SID}.jsonl").rename(home / ".claude" / "projects" / "-p" / f"3f2a{ESC}[2K{RLO}.jsonl")
+    except OSError:
+        pytest.skip("this file system refuses a control character in a file name")
     out = all_outputs(capsys, home, "3f2a")
     assert "more: blackbox scan --verbose" in out["scan"], "an ID that cannot be typed is left out of the hint"
     assert "- and 5 more\n" in out["verbose"]

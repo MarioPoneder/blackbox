@@ -47,6 +47,8 @@ class Event:
     error: bool = False
     sub: bool = False              # done by a sub-agent
     note: str = ""                 # what a reader should know about how far this event can be trusted
+    shell: str = ""                # the shell that ran a command, as the agent's own record says. Never model input
+    hosts: list[str] | None = None  # the hosts a command names, once the rules have read it
     seq: int = 0
 
 
@@ -107,3 +109,4 @@ class Finding:
     ts: datetime | None = None
     seq: int = 0
     count: int = 1
+    again: list[int] = field(default_factory=list)   # other events that raised the same finding (their seq)

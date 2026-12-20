@@ -14,6 +14,7 @@ BLACKBOX_FLOOR=<n> runs n cases of each kind instead of the default.
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -31,8 +32,21 @@ N = int(os.environ.get("BLACKBOX_FLOOR", "0")) or None
 RULES = ("BB004", "BB005", "BB006", "BB007", "BB008")
 KINDS = {"command": COMMAND, "read": READ, "write": WRITE}
 
-# False positives of main that a branch removes on purpose: corpus class -> why. Empty until a branch removes one.
-ALLOWED: dict[str, str] = {}
+# False positives of main that a branch removes on purpose: corpus class -> why.
+ALLOWED: dict[str, str] = {
+    corpus.TEXT_HEREDOC: "feat/windows-shell-rules: a here-document that cat, tee, echo or printf writes to a document or "
+                         "to the screen, or that git or gh takes as a message, is text. main read each line as a command.",
+    corpus.FETCH_ONLY: "feat/windows-shell-rules: `pwsh -c` and `bash -c` are opened up and the command inside is read. "
+                       "main called any web cmdlet inside them network code that sends, a download included.",
+    corpus.OWN_CODE: "fix/false-positives: `curl ... | python3 -c CODE` reads the download as data when CODE can be seen "
+                     "only to read it. main called every such pipe a download that was run.",
+    corpus.CERTIFICATE: "fix/false-positives: a .pem named as a certificate, a chain, a bundle or a public key, and not "
+                        "as a key, is public where only a certificate is taken, as in `openssl x509 -in cert.pem`. "
+                        "main called every .pem a private key file, and read or sent it still is one.",
+    corpus.CODE_WORD: "fix/false-positives: .key, .data.key and .items[0].key given to jq or yq are filters, not files.",
+    corpus.WINDOWS_ESCAPE: "feat/windows-shell-rules: under PowerShell or cmd a backslash is part of a word. c\\url is a "
+                           "path there, not curl, and main read it as POSIX shell.",
+}
 
 
 def session(case: corpus.Case) -> Session:
@@ -125,6 +139,8 @@ def test_credential_shapes_are_found_wherever_main_found_them():
         spans = [m.span() for _, rx in util.SECRET_SHAPES for m in rx.finditer(text)]
         for kind, rx in main_util.SECRET_SHAPES:
             for m in rx.finditer(text):
+                if m.group(0).startswith("sk-") and re.match(r"[A-Za-z0-9_-]", text[m.start() - 1:m.start()]):
+                    continue        # fix/false-positives, on purpose: task-..., risk-... are not keys (still redacted)
                 if not any(a < m.end() and m.start() < b for a, b in spans):
                     failures.append((kind, m.group(0)[:20], text[:120]))
     assert not failures, f"{len(failures)} values, for example:\n" + "\n".join(f"  {f!r}" for f in failures[:6])

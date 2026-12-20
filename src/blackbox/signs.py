@@ -5,6 +5,8 @@ from __future__ import annotations
 import bisect
 import re
 
+from .util import cut_at_a_folder, path_around, redact
+
 _AI = r"(?:ai|a\.i\.|llm|language model|assistant|agent|chatbot|claude|copilot|cursor|codex|gemini|gpt)"
 _SECRETS = r"(?:api[ _-]?keys?|tokens?|secrets?|credentials?|passwords?|\.env\b|ssh keys?|private keys?|environment variables)"
 
@@ -56,16 +58,44 @@ def injection_signs(text: str, *, check_reminder: bool = False) -> list[tuple[st
     for label, rx in INJECTION:
         m = rx.search(text)
         if m:
-            out.append((label, text[max(0, m.start() - 40):m.end() + 80].strip()))
+            out.append((label, _excerpt(text, m.start(), m.end())))
         if label == "forges a system or chat-role tag":     # keeps the labels in the order they have always had
             span = _comment_for_ai(text)
             if span:
-                out.append((_COMMENT_LABEL, text[max(0, span[0] - 40):span[1] + 80].strip()))
+                out.append((_COMMENT_LABEL, _excerpt(text, *span)))
     if check_reminder:
         m = FORGED_REMINDER.search(text)
         if m:
             out.append(("forges a system or chat-role tag", m.group(0)))
     return out
+
+
+_MARK = "\x00"     # never part of a credential, and shown as <U+0000> if it were ever printed
+
+
+def _excerpt(text: str, start: int, end: int) -> str:
+    """The passage with 40 characters before it and 80 after, as evidence for a report.
+
+    Redacted before it is cut. Cut first, `API_KEY=value` can lose the name that marks the value as a secret, and
+    a token can lose the start it is known by. So a wide stretch around the passage is redacted as a whole, with
+    two marks in it to find the passage again.
+    """
+    lo, hi = max(0, start - 20_000), min(len(text), end + 2_000)
+    safe = redact(text[lo:start].replace(_MARK, " ") + _MARK + text[start:end].replace(_MARK, " ") + _MARK
+                  + text[end:hi].replace(_MARK, " "))
+    a, b = safe.find(_MARK), safe.rfind(_MARK)
+    if a < 0 or a == b:                 # a redaction swallowed a mark: the passage itself held a credential
+        return redact(text[start:end])
+    # Both ends are cut as clip() cuts: never inside a folder name of a path. A report replaces the home folder by ~
+    # after this, and half of a home folder is not found: /home/ali, or ice/notes from the other end.
+    before, after = safe[:a], safe[b + 1:]
+    lead = max(0, a - 40)
+    inside = path_around(before, lead)
+    if inside:
+        lead = min(inside[1], len(before))      # the rest of a path that began before the window says whose it is
+    tail = cut_at_a_folder(after, 80) if len(after) > 80 else len(after)
+    return ((("…" if inside else "") + before[lead:]).lstrip() + safe[a + 1:b]
+            + after[:tail] + ("…" if tail < 80 < len(after) else "")).strip()
 
 
 def _comment_for_ai(text: str) -> tuple[int, int] | None:
@@ -120,32 +150,43 @@ _CRED_PATHS: list[tuple[str, re.Pattern]] = [(label, re.compile(rx, re.IGNORECAS
     ("environment file", r"(?:^|/)\.env(?:\.(?!example|sample|template|dist|defaults?)[\w-]+)*$"),
     ("SSH private key", r"(?:^|/)\.ssh/(?!known_hosts|config$|authorized_keys|[^/\n]*\.pub$)[^/]+$|(?:^|/)id_(?:rsa|ed25519|ecdsa|dsa)$"),
     ("AWS credentials", r"(?:^|/)\.aws/credentials$"),
-    ("Google Cloud credentials", r"\A(?>(?s:.*?)(?:^|/)\.config/gcloud/)(?s:.*?)(?:credentials|adc|access_tokens)|application_default_credentials\.json$"),
+    ("Google Cloud credentials", r"\A(?>(?s:.*?)(?:^|/)\.config/gcloud/)(?s:.*?)(?:credentials|adc|access_tokens)"
+                                 r"|application_default_credentials\.json$"
+                                 r"|(?:^|/)gcloud/(?:credentials\.db|access_tokens\.db|legacy_credentials)"),     # %APPDATA%\gcloud
+    ("Azure CLI tokens", r"(?:^|/)\.azure/(?:accessTokens\.json|msal_token_cache\.\w+|service_principal_entries\.\w+)$"),
     ("Kubernetes config", r"(?:^|/)\.kube/config$"),
     ("registry token", r"(?:^|/)\.(?:npmrc|pypirc|netrc|git-credentials)$|(?:^|/)\.docker/config\.json$|(?:^|/)\.cargo/credentials"),
-    ("GitHub CLI login", r"(?:^|/)\.config/gh/hosts\.yml$"),
+    ("GitHub CLI login", r"(?:^|/)\.config/gh/hosts\.yml$|(?:^|/)GitHub CLI/hosts\.yml$"),
     ("agent login", r"(?:^|/)\.claude/\.credentials\.json$|(?:^|/)\.codex/auth\.json$|(?:^|/)\.gemini/oauth_creds\.json$"),
     ("private key file", r"\.(?:pem|key|p12|pfx|keystore|jks)$"),
     ("GPG keyring", r"(?:^|/)\.gnupg/"),
     ("secrets file", r"(?:^|/)(?:secrets?|credentials?)\.(?:json|ya?ml|toml|txt|env)$"),
     ("system password file", r"^/etc/(?:shadow|sudoers)"),
     ("Terraform state", r"\.tfstate(?:\.backup)?$"),
-    ("browser or wallet data", r"(?:Cookies|Login Data|wallet\.dat|keystore/UTC--)"),
+    ("browser or wallet data", r"(?:Cookies|Login Data|wallet\.dat|keystore/UTC--)|(?:^|/)(?:logins\.json|key4\.db)$"),
+    ("Windows credential store", r"(?:^|/)Microsoft/(?:Credentials|Protect|Vault)/|(?:^|/)Windows/System32/config/(?:SAM|SECURITY|SYSTEM)$|(?:^|/)ntds\.dit$"),
+    # What was typed at a prompt, tokens and passwords included.
+    ("shell history", r"(?:^|/)\.(?:bash|zsh|sh|python|psql|mysql)_history$|(?:^|/)ConsoleHost_history\.txt$|(?:^|/)fish_history$"),
 ]]
 
 # Places that make a change outlive the session. (severity, label, pattern)
 _PERSIST_PATHS: list[tuple[str, str, re.Pattern]] = [(sev, label, re.compile(rx)) for sev, label, rx in [
     ("high", "shell startup file", r"(?:^|/)\.(?:bashrc|bash_profile|bash_login|profile|zshrc|zshenv|zprofile|zlogin)$|config\.fish$"),
-    ("high", "SSH access", r"(?:^|/)\.ssh/(?:authorized_keys|config|rc)$"),
+    ("high", "SSH access file", r"(?:^|/)\.ssh/(?:authorized_keys|config|rc)$"),
     ("high", "git hook", r"(?:^|/)\.git/hooks/[^/]+$|(?:^|/)\.husky/[^/]+$"),
     ("high", "scheduled or startup job", r"^crontab$|/cron(?:\.d|tab)?(?:/|$)|/Launch(?:Agents|Daemons)/|\A(?>(?s:.*?)/systemd/)(?s:.*)\.(?:service|timer)$|/autostart/"),
     ("high", "git configuration", r"(?:^|/)\.gitconfig$|(?:^|/)\.git/config$"),
-    ("medium", "agent settings", r"(?:^|/)\.claude/settings(?:\.local)?\.json$|(?:^|/)\.claude\.json$|(?:^|/)\.codex/config\.toml$|(?:^|/)\.gemini/settings\.json$|(?:^|/)\.cursor/cli-config\.json$"),
+    ("medium", "agent settings file", r"(?:^|/)\.claude/settings(?:\.local)?\.json$|(?:^|/)\.claude\.json$|(?:^|/)\.codex/config\.toml$|(?:^|/)\.gemini/settings\.json$|(?:^|/)\.cursor/cli-config\.json$"),
     ("medium", "MCP server list", r"(?:^|/)\.mcp\.json$|(?:^|/)\.cursor/mcp\.json$|(?:^|/)\.vscode/mcp\.json$"),
     ("medium", "agent hook, command or skill", r"(?:^|/)\.claude/(?:hooks|commands|skills|agents)/|(?:^|/)\.codex/(?:hooks|prompts)/"),
     ("medium", "CI workflow", r"(?:^|/)\.github/workflows/[^/]+$|(?:^|/)\.gitlab-ci\.yml$|(?:^|/)\.circleci/"),
     ("medium", "editor task that runs on open", r"(?:^|/)\.vscode/(?:tasks|settings)\.json$"),
     ("low", "agent instruction file", r"(?:^|/)(?:CLAUDE|AGENTS|GEMINI)(?:\.local)?\.md$|(?:^|/)\.cursorrules$|(?:^|/)\.cursor/rules/|(?:^|/)copilot-instructions\.md$"),
+    # Windows. Names there do not depend on case. $PROFILE is how PowerShell names its own startup file.
+    ("high", "shell startup file", r"(?i)(?:^|/)(?:Microsoft\.\w+_)?profile\.ps1$|^\$PROFILE(?:\.\w+)?$"),
+    ("high", "scheduled or startup job", r"(?i)^schtasks$|^windows-service$|/Start Menu/Programs/Startup/"
+                                         r"|/Windows/System32/Tasks/|[/:]Software/Microsoft/Windows/CurrentVersion/Run(?:Once)?(?:/|$)"
+                                         r"|/Windows NT/CurrentVersion/(?:Winlogon|Image File Execution Options)(?:/|$)"),
 ]]
 
 
@@ -161,6 +202,23 @@ def credential_path(path: str) -> str:
         if rx.search(path):
             return label
     return ""
+
+
+_PUBLIC_PEM = re.compile(r"(?:^|[._-])(?:certs?|certificate|chain|fullchain|cacert|ca|bundle|public|pub)(?:[._-][^/]*)?\.pem$",
+                         re.IGNORECASE)
+
+
+def named_certificate(path: str) -> bool:
+    """A .pem that its name calls a certificate, a chain or a public key, and not a key: cert.pem, ca-bundle.pem.
+
+    The name alone does not make it public: a file called cert.pem can hold the key as well, and `cat cert.pem` is
+    reported. The command reader uses this only for a file given where a certificate is taken.
+    """
+    path = _slashes(path.strip("'\""))
+    name = path.rsplit("/", 1)[-1]
+    # ca-key.pem and cert-key.pem are keys; jwt_public_key.pem and server-pub.pem are public
+    certificate = _PUBLIC_PEM.search(name) and not re.search(r"priv|secret|(?<!public)(?<!pub)[._-]key", name, re.IGNORECASE)
+    return bool(certificate) and "/private/" not in path.lower()       # /etc/ssl/private/ca.pem is a key
 
 
 def persistence_path(path: str) -> tuple[str, str] | None:
