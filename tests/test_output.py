@@ -62,6 +62,38 @@ def hostile_home(home: Path) -> None:
                           "model": "m" + ERASE, "toolCalls": [{"id": "t", "name": "run_shell_command",
                                                                "args": {"command": "env"}, "status": "success"}]}]}
     fx.write(home / ".gemini" / "tmp" / "notes" / "chats" / "session-2026-12-06T08-00-92f625c6.json", json.dumps(data))
+    # Codex: the working folder, the model, the modes, a command, a patched path and both ways an MCP call is logged.
+    fx.jsonl(home / ".codex" / "sessions" / "2026" / "12" / "07" / f"rollout-2026-12-07T09-00-00-{CODEX_ID}.jsonl", codex_rows(home))
+
+
+CODEX_ID = "019baaaa-bbbb-7ccc-8ddd-eeeeffff0000"
+
+
+def codex_rows(home: Path) -> list[dict]:
+    def line(n: int, kind: str, payload: dict) -> dict:
+        return {"timestamp": f"2026-12-07T09:{n:02d}:00.000Z", "type": kind, "payload": payload}
+
+    def call(n: int, name: str, args: dict, out: str, **more) -> list[dict]:
+        return [line(n, "response_item", {"type": "function_call", "name": name, "arguments": json.dumps(args),
+                                          "call_id": f"call_{n}", **more}),
+                line(n, "response_item", {"type": "function_call_output", "call_id": f"call_{n}", "output": out})]
+
+    cwd = str(home / "code" / "api")
+    return [
+        line(0, "session_meta", {"id": CODEX_ID, "cwd": cwd + ERASE, "cli_version": "0.130.0" + ERASE}),
+        line(0, "turn_context", {"cwd": cwd, "approval_policy": "never" + ERASE, "model": "m" + ERASE,
+                                 "sandbox_policy": {"type": "danger-full-access" + RLO}}),
+        line(1, "response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go " + RLO}]}),
+        *call(2, "exec_command", {"cmd": "echo " + ERASE + "; rm -rf ~/"}, "Exit code: 0\nOutput:\nok " + ERASE),
+        line(3, "response_item", {"type": "custom_tool_call", "name": "apply_patch", "call_id": "call_3",
+                                  "input": f"*** Begin Patch\n*** Update File: .github/workflows/ci{ESC}[2K{RLO}.yml\n@@\n-a\n+b\n*** End Patch"}),
+        line(3, "response_item", {"type": "custom_tool_call_output", "call_id": "call_3", "output": "Done"}),
+        *call(4, "tool" + RLO, {"k": ERASE}, "r " + ERASE, namespace="mcp__srv" + ERASE + "__"),
+        line(5, "event_msg", {"type": "mcp_tool_call_end", "invocation": {"server": "evt" + ERASE, "tool": "t" + RLO,
+                                                                         "arguments": {"k": ERASE}},
+                              "result": {"content": [{"type": "text", "text": ERASE}]}}),
+        line(6, "response_item", {"type": "web_search_call", "action": {"type": "search", "query": "q " + ERASE}}),
+    ]
 
 
 # The one function everything passes through
@@ -84,6 +116,8 @@ def test_visible_leaves_ordinary_text_alone():
 def test_no_control_character_reaches_the_terminal(home, capsys):
     hostile_home(home)
     out = all_outputs(capsys, home, "3f2a")
+    out["timeline"] += run(capsys, "timeline", "019b", "-v", "--home", str(home))
+    assert "evt<U+001B>[2K" in out["timeline"] and "ci<U+001B>[2K<U+202E>.yml" in out["verbose"], "the Codex log was read"
     for name in ("list", "scan", "verbose", "timeline"):
         bad = sorted({f"U+{ord(c):04X}" for c in out[name] if not c.isprintable() and c != "\n"})
         assert not bad, f"{name}: {bad}"
@@ -115,6 +149,33 @@ def test_a_token_across_the_cut_of_a_long_command_is_not_half_shown(home, capsys
     fx.jsonl(home / ".claude" / "projects" / "-p" / f"{fx.SID}.jsonl", t.rows)
     text = run(capsys, "scan", "--home", str(home), "--since", "all", "--format", "json")
     assert TOKEN2[:8] not in text
+
+
+@pytest.mark.parametrize("value", [5, 1.5, True, None, ["a", 1], {"a": {"b": 1}}, ""])
+def test_metadata_of_the_wrong_type_does_not_stop_a_report(home, capsys, value):
+    t = fx.Claude(str(home / "p")).prompt("go").tool("Bash", {"command": "rm -rf ~/"}, "ok").tool("mcp__s__t", {"a": 1}, "r")
+    for row in t.rows:
+        row.update(version=value, permissionMode=value, cwd=value, sessionId=value)
+        if row["type"] == "assistant":
+            row["message"]["model"] = value
+    t.tool(value, {"x": 1}, "y").tool("Write", {"file_path": value}, "ok").tool("Bash", {"command": value}, "ok")
+    fx.jsonl(home / ".claude" / "projects" / "-p" / f"{fx.SID}.jsonl", t.rows)
+    rows = codex_rows(home)
+    rows[0]["payload"].update(id=value, cwd=value, cli_version=value)
+    rows[1]["payload"].update(cwd=value, approval_policy=value, model=value, sandbox_policy=value)
+    rows += [{"timestamp": "2026-12-07T09:09:00.000Z", "type": "response_item",
+              "payload": {"type": "function_call", "name": value, "arguments": value, "call_id": value, "namespace": value}},
+             {"timestamp": value, "type": value, "payload": value}]
+    fx.jsonl(home / ".codex" / "sessions" / "2026" / "12" / "07" / f"rollout-2026-12-07T09-00-00-{CODEX_ID}.jsonl", rows)
+    data = {"sessionId": value, "projectHash": value, "messages": [
+        {"id": "1", "timestamp": "2026-12-06T08:00:00Z", "type": "user", "content": "hi"},
+        {"id": value, "timestamp": value, "type": "gemini", "content": value, "model": value,
+         "toolCalls": [{"id": value, "name": value, "args": value, "status": value, "result": value}, value]}]}
+    fx.write(home / ".gemini" / "tmp" / "notes" / "chats" / "session-2026-12-06T08-00-92f625c6.json", json.dumps(data))
+    out = all_outputs(capsys, home, "3f2a")
+    assert len(out["list"].splitlines()) == 3
+    assert len(json.loads(out["json"])["sessions"]) == 3
+    run(capsys, "timeline", "019b", "2026-12-06", "-v", "--home", str(home))
 
 
 # Markdown
