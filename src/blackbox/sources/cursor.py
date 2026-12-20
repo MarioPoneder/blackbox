@@ -41,6 +41,12 @@ def discover(home: Path, environ: dict) -> list[SessionRef]:
                 # Listed as one session that could not be read, so that the chats in it are not simply absent.
                 refs.setdefault(db.name, SessionRef(AGENT, db.name, [db], _mtime(db),
                                                     {"db": True, "problem": f"could not read {db.name}: {type(exc).__name__}"}))
+            if _wal_left_out(db):
+                refs.setdefault(db.name + "-wal", SessionRef(AGENT, db.name + "-wal", [db], _mtime(db), {
+                    "db": True, "problem": f"{db.name}-wal was not read, because reading it would change the files "
+                                           "beside the database. The newest chats may be missing. They are read once "
+                                           "the editor has written them into the database, which it does when it is "
+                                           "closed"}))
     return list(refs.values())
 
 
@@ -162,14 +168,22 @@ def _turn_time(text: str) -> datetime | None:
 
 
 def _connect(db: Path) -> sqlite3.Connection:
-    """Read-only. If Cursor holds the file, fall back to reading it as it stands on disk."""
-    uri = db.resolve().as_uri()
+    """The database file as it stands on disk, opened so that nothing beside it is touched.
+
+    A database in WAL mode keeps its newest changes in a -wal file, and a reader of that file needs the -shm file
+    that indexes it. SQLite creates the -shm file when it is missing, and writes to it when it is there, even for a
+    read-only connection: a read changed its bytes and its time. immutable=1 reads the database file alone and
+    touches neither. What is still only in the -wal file is not read, and the report says so.
+    """
+    return sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro&immutable=1", uri=True, timeout=1)
+
+
+def _wal_left_out(db: Path) -> bool:
+    """True when the database has changes that are still only in its -wal file, which _connect() does not read."""
     try:
-        conn = sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=1)
-        conn.execute("SELECT 1 FROM cursorDiskKV LIMIT 1")
-        return conn
-    except sqlite3.Error:
-        return sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True, timeout=1)
+        return db.with_name(db.name + "-wal").stat().st_size > 0
+    except OSError:
+        return False
 
 
 def _range(conn: sqlite3.Connection, prefix: str):

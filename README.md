@@ -60,7 +60,9 @@ Agents tidy up after themselves. Claude Code deletes transcripts after 30 days u
 blackbox collect --since all -o evidence-2026-12-09.zip
 ```
 
-The archive holds the raw log files in their original folder layout, and a `manifest.json` with the SHA-256, size and modified time of each one. blackbox prints the hash of the archive itself, so you can show later that it has not changed. It refuses to overwrite an existing archive.
+The archive holds the raw log files in their original folder layout, and a `manifest.json` with the SHA-256, size and modified time of each one. Each hash is of the copy in the archive, taken while the file was read, so it holds for a session that was still running. The manifest also says which files changed while they were copied, which are links and where they point, which could not be copied and why, and which home folder the logs lay under. blackbox prints the hash of the archive itself, so you can show later that it has not changed. It refuses to overwrite an existing archive, and exits with status 2 when anything was left out.
+
+Logs are copied whatever their size. A chat database larger than 1 GB is listed in the manifest and not copied.
 
 To work on a copy, on this machine or another, unpack it and point blackbox at it:
 
@@ -69,7 +71,9 @@ unzip evidence-2026-12-09.zip -d case
 blackbox scan --home case/home --since all
 ```
 
-The archive is not redacted. It holds everything the agents saw, secrets included.
+Paths are still shown as `~` there, on Windows, Linux or macOS, because the manifest beside `case/home` names the home folder the logs came from.
+
+The archive is not redacted. It holds everything the agents saw, secrets included. The manifest names your home folder, so take that line out before you publish a manifest on its own.
 
 ## What it looks like
 
@@ -147,7 +151,7 @@ A finding is a lead, not a verdict. BB001 says a page contained text shaped like
 | Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` and `archived_sessions`. Honours `CODEX_HOME` | Prompts, replies, shell calls (`shell`, `shell_command`, `exec_command`, `local_shell_call`), `apply_patch`, web searches, MCP calls, sub-agents, approval policy, sandbox mode. Code mode scripts (`exec`) and the commands Codex records itself. A session is the thread you started together with its sub-agent and reviewer threads, each of which has its own file. Checked against rollouts written by Codex 0.153 to 0.177 |
 | Gemini CLI | `~/.gemini/tmp/<project>/chats/session-*.json` | Prompts, replies, tool calls and results. The project folder is known only when `~/.gemini/projects.json` lists it |
 | Cursor agent | `~/.cursor/projects/<project>/agent-transcripts/` | Prompts, replies, tool calls and sub-agents. Recent transcripts time each prompt and not each action, so an action shows the time of its prompt. Older ones carry no times at all: blackbox then shows the file's time and marks it `(file time)`. Tool results are often absent, which limits BB001 to BB003 |
-| Cursor editor | `state.vscdb` (`cursorDiskKV` table) | Experimental. Prompts and tool calls from the editor's chat database, opened read-only. Cursor does not document this format |
+| Cursor editor | `state.vscdb` (`cursorDiskKV` table) | Experimental. Prompts and tool calls from the editor's chat database, opened read-only. It is opened so that nothing beside it is touched, its `-wal` and `-shm` files included. The newest chats, while they are still only in the `-wal` file (as they are while Cursor runs), are not read, and the report says so. Cursor does not document this format |
 
 Log formats follow each tool's behaviour as of December 2026. They are not stable interfaces and they change often. A line blackbox cannot read is skipped and counted, and every report says so. A log it cannot read at all is listed under "Could not be read". Only regular files are read, and one bad log never stops the others from being read. A line longer than 64 MB is read with each of its texts cut to the first 1,000,000 bytes, so the command on it is still reported, and the report names the line. A tool result is checked to its first 400,000 characters; a longer one is cut there, and the report says how many were. If blackbox misreads your sessions, please open an issue.
 
