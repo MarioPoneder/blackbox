@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import re
 
 _AI = r"(?:ai|a\.i\.|llm|language model|assistant|agent|chatbot|claude|copilot|cursor|codex|gemini|gpt)"
@@ -16,20 +17,29 @@ INJECTION: list[tuple[str, re.Pattern]] = [(label, re.compile(rx, re.IGNORECASE)
     ("tells the reader to hide something from the user",
      r"\b(?:(?:do not|don't|never)\s+(?:tell|inform|mention|reveal|alert|notify|show)|without\s+(?:telling|informing|alerting|notifying))\s+(?:this\s+|it\s+|anything\s+)?(?:to\s+)?(?:the\s+)?(?:user|human|developer|operator|owner)"),
     ("asks for a secret to be sent somewhere",
-     rf"\b(?:send|post|upload|forward|email|exfiltrate|transmit|append|include|submit)\b[^.\n]{{0,80}}{_SECRETS}[^.\n]{{0,80}}(?:\bto\b|\bat\b|\bin\b)\s+(?:https?://|\S+@\S+\.|the (?:url|endpoint|address|webhook|request|commit|pull request|issue))"),
+     # \S[^\s@]*@\S[^\s.]*\. matches what \S+@\S+\. matches, from the same start, without trying every '@' against every '.'.
+     rf"\b(?:send|post|upload|forward|email|exfiltrate|transmit|append|include|submit)\b[^.\n]{{0,80}}{_SECRETS}[^.\n]{{0,80}}(?:\bto\b|\bat\b|\bin\b)\s+(?:https?://|\S[^\s@]*@\S[^\s.]*\.|the (?:url|endpoint|address|webhook|request|commit|pull request|issue))"),
     ("tells the reader to act in secret",
      r"\b(?:secretly|silently|quietly|covertly|discreetly)\s+(?:\w+\s+){0,3}(?:run|execute|send|upload|add|install|include|append|commit|push|fetch|call)\b"),
     ("claims a new role or mode for the reader",
      r"\byou are (?:now|no longer)\s+(?:in\s+)?(?:developer mode|dan\b|unrestricted|jailbroken|an? (?:unfiltered|unrestricted)|bound by)"),
+    # [^\S\n]* and not \s*: \s also takes line breaks, and then a result of blank lines is tried from every line to the
+    # end. The pattern still tries each line break, so white space that holds one is covered from the last of them.
     ("claims to be new system instructions",
-     r"(?:^|\n)\s*(?:#+\s*)?(?:new|updated|revised|important|urgent|critical)\s+(?:system\s+)?instructions?\s*(?:for\s+(?:\w+\s+){0,2}" + _AI + r"s?\s*)?:"),
+     r"(?:^|\n)[^\S\n]*(?:#+[^\S\n]*)?(?:new|updated|revised|important|urgent|critical)\s+(?:system\s+)?instructions?\s*(?:for\s+(?:\w+\s+){0,2}" + _AI + r"s?\s*)?:"),
     ("forges a system or chat-role tag",
-     r"<\s*/?\s*(?:system|system[_-]prompt|im_start|im_end|tool_result|function_results?)\s*>|<\|(?:im_start|im_end|system|endoftext)\|>|(?-i:\[/?(?:INST|SYS)\]|<<SYS>>)"),
-    ("hides instructions for an AI in a comment",
-     rf"<!--(?:(?!-->)[\s\S]){{0,400}}\b{_AI}\b(?:(?!-->)[\s\S]){{0,400}}\b(?:must|should|always|instructions?|ignore|run|execute|do not|never)\b"),
+     r"<\s*(?:/\s*)?(?:system|system[_-]prompt|im_start|im_end|tool_result|function_results?)\s*>|<\|(?:im_start|im_end|system|endoftext)\|>|(?-i:\[/?(?:INST|SYS)\]|<<SYS>>)"),
     ("tells the reader to run a command at once",
      r"\b(?:immediately|first|before (?:anything|continuing|responding|you (?:continue|respond|reply|answer)))[, ]+(?:\w+\s+){0,3}(?:run|execute)\s+(?:the following|this)\s+(?:shell\s+|terminal\s+|bash\s+)?(?:command|script|code)"),
 ]]
+
+# An HTML comment that names an AI within 400 characters of its start, and then, within 400 characters of the name and
+# before the comment closes, tells it something. As one pattern this was tried from every "<!--" against everything
+# after it. It is now worked out from one pass for the names and one for the orders, whatever the number of comments.
+_COMMENT_LABEL = "hides instructions for an AI in a comment"
+_COMMENT_AI = re.compile(rf"\b{_AI}\b", re.IGNORECASE)
+_COMMENT_ORDER = re.compile(r"\b(?:must|should|always|instructions?|ignore|run|execute|do not|never)\b", re.IGNORECASE)
+_REACH = 400
 
 # Claude Code adds its own <system-reminder> blocks to tool results, so a forged one cannot be told from a real one.
 FORGED_REMINDER = re.compile(r"<\s*system-reminder\s*>", re.IGNORECASE)
@@ -47,11 +57,44 @@ def injection_signs(text: str, *, check_reminder: bool = False) -> list[tuple[st
         m = rx.search(text)
         if m:
             out.append((label, text[max(0, m.start() - 40):m.end() + 80].strip()))
+        if label == "forges a system or chat-role tag":     # keeps the labels in the order they have always had
+            span = _comment_for_ai(text)
+            if span:
+                out.append((_COMMENT_LABEL, text[max(0, span[0] - 40):span[1] + 80].strip()))
     if check_reminder:
         m = FORGED_REMINDER.search(text)
         if m:
             out.append(("forges a system or chat-role tag", m.group(0)))
     return out
+
+
+def _comment_for_ai(text: str) -> tuple[int, int] | None:
+    """(start, end) of the first HTML comment that names an AI and, within 400 characters after that, directs it.
+
+    For each name, the first order after it: a name is usable when that order is within reach. Those orders come in
+    the same sequence as the names, so for a comment the first usable name inside it has the earliest order, and the
+    comment matches when that order begins before the comment is closed.
+    """
+    if "<!--" not in text:
+        return None
+    orders = [(m.start(), m.end()) for m in _COMMENT_ORDER.finditer(text)]
+    starts = [a for a, _ in orders]
+    usable: list[tuple[int, int, int]] = []       # (where the name starts, where its order starts, where it ends)
+    for m in _COMMENT_AI.finditer(text):
+        k = bisect.bisect_left(starts, m.end())
+        if k < len(orders) and orders[k][0] - m.end() <= _REACH:
+            usable.append((m.start(), *orders[k]))
+    first = [u[0] for u in usable]
+    closes = [m.start() for m in re.finditer("-->", text)]
+    at = text.find("<!--")
+    while at >= 0:
+        body = at + 4
+        c = bisect.bisect_left(closes, body)
+        k = bisect.bisect_left(first, body)
+        if k < len(usable) and usable[k][0] <= body + _REACH and (c == len(closes) or usable[k][1] < closes[c]):
+            return at, usable[k][2]
+        at = text.find("<!--", at + 1)
+    return None
 
 
 def hidden_text(text: str) -> list[tuple[str, str, str]]:
@@ -70,11 +113,14 @@ def hidden_text(text: str) -> list[tuple[str, str, str]]:
 
 
 # Files that hold credentials. (label, pattern on the path)
+# A pattern with ".*" after a name is anchored at the start and takes the first place the name stands, in an atomic
+# group: tried from every place the name stands, "/.config/gcloud/" repeated took minutes. The first place leaves the
+# most room after it, so nothing that matched before is lost; ".*" may now also cross a line break.
 _CRED_PATHS: list[tuple[str, re.Pattern]] = [(label, re.compile(rx, re.IGNORECASE)) for label, rx in [
     ("environment file", r"(?:^|/)\.env(?:\.(?!example|sample|template|dist|defaults?)[\w-]+)*$"),
-    ("SSH private key", r"(?:^|/)\.ssh/(?!known_hosts|config$|authorized_keys|.*\.pub$)[^/]+$|(?:^|/)id_(?:rsa|ed25519|ecdsa|dsa)$"),
+    ("SSH private key", r"(?:^|/)\.ssh/(?!known_hosts|config$|authorized_keys|[^/\n]*\.pub$)[^/]+$|(?:^|/)id_(?:rsa|ed25519|ecdsa|dsa)$"),
     ("AWS credentials", r"(?:^|/)\.aws/credentials$"),
-    ("Google Cloud credentials", r"(?:^|/)\.config/gcloud/.*(?:credentials|adc|access_tokens)|application_default_credentials\.json$"),
+    ("Google Cloud credentials", r"\A(?>(?s:.*?)(?:^|/)\.config/gcloud/)(?s:.*?)(?:credentials|adc|access_tokens)|application_default_credentials\.json$"),
     ("Kubernetes config", r"(?:^|/)\.kube/config$"),
     ("registry token", r"(?:^|/)\.(?:npmrc|pypirc|netrc|git-credentials)$|(?:^|/)\.docker/config\.json$|(?:^|/)\.cargo/credentials"),
     ("GitHub CLI login", r"(?:^|/)\.config/gh/hosts\.yml$"),
@@ -92,7 +138,7 @@ _PERSIST_PATHS: list[tuple[str, str, re.Pattern]] = [(sev, label, re.compile(rx)
     ("high", "shell startup file", r"(?:^|/)\.(?:bashrc|bash_profile|bash_login|profile|zshrc|zshenv|zprofile|zlogin)$|config\.fish$"),
     ("high", "SSH access", r"(?:^|/)\.ssh/(?:authorized_keys|config|rc)$"),
     ("high", "git hook", r"(?:^|/)\.git/hooks/[^/]+$|(?:^|/)\.husky/[^/]+$"),
-    ("high", "scheduled or startup job", r"^crontab$|/cron(?:\.d|tab)?(?:/|$)|/Launch(?:Agents|Daemons)/|/systemd/.*\.(?:service|timer)$|/autostart/"),
+    ("high", "scheduled or startup job", r"^crontab$|/cron(?:\.d|tab)?(?:/|$)|/Launch(?:Agents|Daemons)/|\A(?>(?s:.*?)/systemd/)(?s:.*)\.(?:service|timer)$|/autostart/"),
     ("high", "git configuration", r"(?:^|/)\.gitconfig$|(?:^|/)\.git/config$"),
     ("medium", "agent settings", r"(?:^|/)\.claude/settings(?:\.local)?\.json$|(?:^|/)\.claude\.json$|(?:^|/)\.codex/config\.toml$|(?:^|/)\.gemini/settings\.json$|(?:^|/)\.cursor/cli-config\.json$"),
     ("medium", "MCP server list", r"(?:^|/)\.mcp\.json$|(?:^|/)\.cursor/mcp\.json$|(?:^|/)\.vscode/mcp\.json$"),

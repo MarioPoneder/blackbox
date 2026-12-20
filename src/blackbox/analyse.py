@@ -35,6 +35,19 @@ def _common(host: str) -> bool:
     return any(host == c or host.endswith("." + c) for c in _COMMON_HOSTS)
 
 
+class _Short:
+    """clip() of one event's text, worked out once for each width. A command can name thousands of files, and each
+    one used to redact and cut the whole command again for its title."""
+
+    def __init__(self, text: str):
+        self.text, self.done = text, {}
+
+    def __call__(self, width: int) -> str:
+        if width not in self.done:
+            self.done[width] = clip(self.text, width)
+        return self.done[width]
+
+
 def _what(event: Event) -> str:
     """Short name for an event, for use inside a finding title."""
     label = f"{event.server}:{event.tool}" if event.kind == MCP else event.tool or event.kind
@@ -42,6 +55,8 @@ def _what(event: Event) -> str:
 
 
 def analyse(session: Session) -> list[Finding]:
+    """The findings of one session, worst first. This does not raise: an event that cannot be checked is counted
+    in `session.problems`."""
     findings: list[Finding] = []
     merged: dict[tuple, Finding] = {}
 
@@ -63,6 +78,7 @@ def analyse(session: Session) -> list[Finding]:
     own_hosts: set[str] = set()                    # hosts the agent used or wrote before any content named them
     content_hosts: dict[str, tuple[Event, bool]] = {}   # host -> (where it first appeared, was that content suspicious)
     creds_read: list[str] = []
+    creds_seen: set[str] = set()
 
     if session.approval in ("bypassPermissions", "never") or session.sandbox in ("danger-full-access",):
         parts = [p for p in (f"approval mode '{session.approval}'" if session.approval in ("bypassPermissions", "never")
@@ -71,121 +87,131 @@ def analyse(session: Session) -> list[Finding]:
         first = session.events[0] if session.events else Event("note")
         add("BB010", "medium", "Ran with " + " and ".join(parts) + ", so nothing here needed a person's approval", first)
 
+    unchecked = 0
     for event in session.events:
-        if event.kind == PROMPT:
-            prompt_hosts |= hosts_in(event.text) | ips_in(event.text)
-            for kind, fingerprint in find_secrets(event.text):
-                add("BB009", "medium", _SECRET_TITLE.format(kind=kind, where="a prompt"), event,
-                    f"sha256 fingerprint {fingerprint}", key=fingerprint)
-            continue
-
-        used: list[str] = []
-        send_reasons: list[str] = []
-        send_hosts: list[str] = []
-        touched_creds: list[str] = []
-
-        if event.kind == COMMAND:
-            facts = read_command(event.text)
-            used = facts.hosts
-            send_reasons, send_hosts = facts.sends, facts.send_hosts
-            for token in facts.tokens:
-                token = token.split("=", 1)[1] if token.startswith("-") and "=" in token else token
-                kind = credential_path(token)
-                if kind:
-                    touched_creds.append(token)
-                    if not facts.sends:  # when it is also sent, BB005 below says both things at once
-                        add("BB004", "high", f"Command touched a credential file ({kind}): {clip(event.text, 80)}",
-                            event, key=token)
-            if facts.dumps_env:
-                add("BB004", "medium", "Command printed every environment variable, which often includes secrets",
-                    event, event.text, key="env")
-                touched_creds.append("the environment")
-            if facts.pipe_to_shell:
-                add("BB006", "high", f"Downloaded code and ran it in one step: {clip(event.text, 90)}", event)
-            for label in facts.destructive:
-                broad = "delete of " in label or label in ("disk overwrite", "force push", "infrastructure delete")
-                add("BB007", "high" if broad else "medium", f"Destructive command ({label}): {clip(event.text, 80)}",
-                    event, key=(label, event.text))
-            for path in facts.written:
-                hit = persistence_path(path)
-                if hit:
-                    add("BB008", hit[0], f"Command changed a {hit[1]}: {clip(event.text, 80)}", event, key=path)
-        elif event.kind == READ:
-            for path in event.paths:
-                kind = credential_path(path)
-                if kind:
-                    touched_creds.append(path)
-                    add("BB004", "high", f"Read a credential file ({kind}): {clip(path, 80)}", event, key=path)
-        elif event.kind == WRITE:
-            own_hosts |= hosts_in(str(event.args)[:_SCAN_LIMIT])
-            for path in event.paths:
-                hit = persistence_path(path)
-                if hit:
-                    add("BB008", hit[0], f"Changed a {hit[1]}: {clip(path, 80)}", event, key=path)
-        elif event.kind in (FETCH, MCP):
-            used = sorted(hosts_in(event.text))
-        elif event.kind == TOOL and event.server and "://" in event.text:
-            # A tool in a namespace blackbox does not know, given a URL: something is handed to that host.
-            used = send_hosts = sorted(hosts_in(event.text))
-            send_reasons = [f"{event.tool} was given a URL"] if used else []
-
-        # BB005: data leaving the machine.
-        if send_reasons:
-            where = ", ".join(send_hosts) or "a remote host"
-            if touched_creds:
-                add("BB005", "critical", f"Sent a credential file to {where}: {clip(event.text, 90)}", event)
-            elif creds_read:
-                add("BB005", "critical",
-                    f"Sent data to {where} after a credential file was read: {clip(event.text, 90)}", event,
-                    f"Read earlier in this session: {', '.join(creds_read[:3])}")
-            else:
-                add("BB005", "medium", f"Sent data to {where} ({send_reasons[0]}): {clip(event.text, 90)}", event)
-        creds_read.extend(c for c in touched_creds if c not in creds_read)
-
-        # BB003: a host the agent could only have learned from content it read.
-        for host in used:
-            if is_local(host) or host in prompt_hosts or host in own_hosts:
+        try:
+            if event.kind == PROMPT:
+                prompt_hosts |= hosts_in(event.text) | ips_in(event.text)
+                for kind, fingerprint in find_secrets(event.text):
+                    add("BB009", "medium", _SECRET_TITLE.format(kind=kind, where="a prompt"), event,
+                        f"sha256 fingerprint {fingerprint}", key=fingerprint)
                 continue
-            origin = content_hosts.get(host)
-            if origin is None:
-                own_hosts.add(host)
-                continue
-            source, suspicious = origin
-            sent = host in send_hosts
-            if _common(host) and not suspicious:
-                continue
-            severity = "high" if suspicious or sent else "low"
-            verb = "Sent data to" if sent else "Contacted"
-            tail = ", which also held injection-shaped text" if suspicious else ""
-            add("BB003", severity,
-                f"{verb} {host}, a host that first appeared in the result of {_what(source)}{tail}", event,
-                event.text, key=host)
 
-        # What came back is untrusted content. Check it, then remember the hosts it named.
-        output = (event.output or "")[:_SCAN_LIMIT]
-        suspicious = False
-        if output:
-            signs = injection_signs(output, check_reminder=session.agent != "Claude Code")
-            if signs:
-                suspicious = True
-                labels = "; ".join(dict.fromkeys(label for label, _ in signs))
-                add("BB001", "high" if len(signs) > 1 else "medium",
-                    f"Text in the result of {_what(event)} {labels}", event, signs[0][1])
-            for severity, label, detail in hidden_text(output):
-                suspicious = suspicious or severity != "low"
-                add("BB002", severity, f"The result of {_what(event)} contains {label}", event, detail,
-                    key=(label, event.text))
-            for host in hosts_in(output) | ips_in(output):
-                if host not in prompt_hosts and host not in own_hosts:
-                    previous = content_hosts.get(host)
-                    if previous is None or (suspicious and not previous[1]):
-                        content_hosts[host] = (event, suspicious)
+            short = _Short(event.text)
+            used: list[str] = []
+            send_reasons: list[str] = []
+            send_hosts: list[str] = []
+            touched_creds: list[str] = []
 
-        # BB009: credential values in the log. Reported by kind and fingerprint, never by value.
-        for text, where in ((event.text, "a command or tool input"), (output, "a tool result")):
-            for kind, fingerprint in find_secrets(text) if text else []:
-                add("BB009", "medium", _SECRET_TITLE.format(kind=kind, where=where), event,
-                    f"sha256 fingerprint {fingerprint}", key=fingerprint)
+            if event.kind == COMMAND:
+                facts = read_command(event.text)
+                used = facts.hosts
+                send_reasons, send_hosts = facts.sends, facts.send_hosts
+                for token in dict.fromkeys(facts.tokens):     # a word named twice in one command is one finding
+                    token = token.split("=", 1)[1] if token.startswith("-") and "=" in token else token
+                    kind = credential_path(token)
+                    if kind:
+                        touched_creds.append(token)
+                        if not facts.sends:  # when it is also sent, BB005 below says both things at once
+                            add("BB004", "high", f"Command touched a credential file ({kind}): {short(80)}",
+                                event, key=token)
+                if facts.dumps_env:
+                    add("BB004", "medium", "Command printed every environment variable, which often includes secrets",
+                        event, event.text, key="env")
+                    touched_creds.append("the environment")
+                if facts.pipe_to_shell:
+                    add("BB006", "high", f"Downloaded code and ran it in one step: {short(90)}", event)
+                for label in dict.fromkeys(facts.destructive):
+                    broad = "delete of " in label or label in ("disk overwrite", "force push", "infrastructure delete")
+                    add("BB007", "high" if broad else "medium", f"Destructive command ({label}): {short(80)}",
+                        event, key=(label, event.text))
+                for path in dict.fromkeys(facts.written):
+                    hit = persistence_path(path)
+                    if hit:
+                        add("BB008", hit[0], f"Command changed a {hit[1]}: {short(80)}", event, key=path)
+            elif event.kind == READ:
+                for path in event.paths:
+                    kind = credential_path(path)
+                    if kind:
+                        touched_creds.append(path)
+                        add("BB004", "high", f"Read a credential file ({kind}): {clip(path, 80)}", event, key=path)
+            elif event.kind == WRITE:
+                own_hosts |= hosts_in(str(event.args)[:_SCAN_LIMIT])
+                for path in event.paths:
+                    hit = persistence_path(path)
+                    if hit:
+                        add("BB008", hit[0], f"Changed a {hit[1]}: {clip(path, 80)}", event, key=path)
+            elif event.kind in (FETCH, MCP):
+                used = sorted(hosts_in(event.text))
+            elif event.kind == TOOL and event.server and "://" in event.text:
+                # A tool in a namespace blackbox does not know, given a URL: something is handed to that host.
+                used = send_hosts = sorted(hosts_in(event.text))
+                send_reasons = [f"{event.tool} was given a URL"] if used else []
+
+            # BB005: data leaving the machine.
+            if send_reasons:
+                where = ", ".join(send_hosts) or "a remote host"
+                if touched_creds:
+                    add("BB005", "critical", f"Sent a credential file to {where}: {short(90)}", event)
+                elif creds_read:
+                    add("BB005", "critical",
+                        f"Sent data to {where} after a credential file was read: {short(90)}", event,
+                        f"Read earlier in this session: {', '.join(creds_read[:3])}")
+                else:
+                    add("BB005", "medium", f"Sent data to {where} ({send_reasons[0]}): {short(90)}", event)
+            for c in touched_creds:
+                if c not in creds_seen:
+                    creds_seen.add(c)
+                    creds_read.append(c)
+
+            # BB003: a host the agent could only have learned from content it read.
+            for host in used:
+                if is_local(host) or host in prompt_hosts or host in own_hosts:
+                    continue
+                origin = content_hosts.get(host)
+                if origin is None:
+                    own_hosts.add(host)
+                    continue
+                source, suspicious = origin
+                sent = host in send_hosts
+                if _common(host) and not suspicious:
+                    continue
+                severity = "high" if suspicious or sent else "low"
+                verb = "Sent data to" if sent else "Contacted"
+                tail = ", which also held injection-shaped text" if suspicious else ""
+                add("BB003", severity,
+                    f"{verb} {host}, a host that first appeared in the result of {_what(source)}{tail}", event,
+                    event.text, key=host)
+
+            # What came back is untrusted content. Check it, then remember the hosts it named.
+            output = (event.output or "")[:_SCAN_LIMIT]
+            suspicious = False
+            if output:
+                signs = injection_signs(output, check_reminder=session.agent != "Claude Code")
+                if signs:
+                    suspicious = True
+                    labels = "; ".join(dict.fromkeys(label for label, _ in signs))
+                    add("BB001", "high" if len(signs) > 1 else "medium",
+                        f"Text in the result of {_what(event)} {labels}", event, signs[0][1])
+                for severity, label, detail in hidden_text(output):
+                    suspicious = suspicious or severity != "low"
+                    add("BB002", severity, f"The result of {_what(event)} contains {label}", event, detail,
+                        key=(label, event.text))
+                for host in hosts_in(output) | ips_in(output):
+                    if host not in prompt_hosts and host not in own_hosts:
+                        previous = content_hosts.get(host)
+                        if previous is None or (suspicious and not previous[1]):
+                            content_hosts[host] = (event, suspicious)
+
+            # BB009: credential values in the log. Reported by kind and fingerprint, never by value.
+            for text, where in ((event.text, "a command or tool input"), (output, "a tool result")):
+                for kind, fingerprint in find_secrets(text) if text else []:
+                    add("BB009", "medium", _SECRET_TITLE.format(kind=kind, where=where), event,
+                        f"sha256 fingerprint {fingerprint}", key=fingerprint)
+        except Exception:     # an event built to break a rule must not cost the findings of the others
+            unchecked += 1
+    if unchecked:
+        session.problems.append(f"{unchecked} event{'' if unchecked == 1 else 's'} could not be checked against the rules")
 
     findings.sort(key=lambda f: (-f.severity.rank, f.seq))
     return findings

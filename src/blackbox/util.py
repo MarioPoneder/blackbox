@@ -21,10 +21,59 @@ SECRET_SHAPES: list[tuple[str, re.Pattern]] = [
     ("private key", re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----(?:[^-]{0,8000}-----END (?:[A-Z]+ )?PRIVATE KEY-----)?")),
 ]
 
-_KEYED = re.compile(
-    r"(?i)\b((?:[A-Z0-9_]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)[A-Z0-9_]*)\s*[=:]\s*)"
-    r"(\"[^\"\s]{6,}\"|'[^'\s]{6,}'|[^\s\"'&;,<>]{6,})"
-)
+
+
+class _Keyed:
+    """NAME=value, NAME: value: a value given away by a name that contains one of `names`.
+
+    As a pattern, (?i)\\b([A-Z0-9_]*(?:names)[A-Z0-9_]*\\s*[=:]\\s*)(value), which is what it does. But tried as a
+    pattern, a word of 100,000 letters with "token" in it again and again is matched from every "token" to the end
+    of the word: minutes for one command. Here each word is looked at once. sub() gives the same text as re.sub()
+    with that pattern would; tests/test_floor.py holds it to that.
+    """
+
+    _RUN = re.compile(r"(?i)[A-Z0-9_]+")
+    _WORD = re.compile(r"\w")
+
+    def __init__(self, names: str, between: str, value: str):
+        self.names = re.compile(f"(?i){names}")
+        self.between = re.compile(f"(?i){between}")
+        self.value = re.compile(f"(?i){value}")
+
+    def finditer(self, text: str):
+        """(start, end of the name and separator, end of the value), from the left, as re.finditer would give them."""
+        pos = 0
+        for run in self._RUN.finditer(text):
+            p, r = run.span()
+            if p < pos or (p and self._WORD.match(text, p - 1)):
+                continue                                # inside a match, or not where a word begins
+            end = None
+            if text.startswith("-", r):                 # no separator follows the word: only api-key and the like,
+                after = self._RUN.match(text, r + 1)    # a name that runs on over the hyphen, can match here
+                stop = after.end() if after else r + 1
+                if any((m := self.names.match(text, q, stop)) and m.end() > r for q in range(max(p, r - 12), r)):
+                    end = stop
+            elif self.names.search(text, p, r):
+                end = r                                 # a name inside the word: the word is the name
+            if end is None:
+                continue
+            sep = self.between.match(text, end)
+            value = self.value.match(text, sep.end()) if sep else None
+            if value:
+                yield p, sep.end(), value.end()
+                pos = value.end()
+
+    def sub(self, replace, text: str) -> str:
+        """replace(name and separator, value) gives the text that stands for one match."""
+        out, last = [], 0
+        for start, mid, end in self.finditer(text):
+            out += [text[last:start], replace(text[start:mid], text[mid:end])]
+            last = end
+        return "".join(out) + text[last:] if out else text
+
+
+_KEYED = _Keyed(r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)", r"\s*[=:]\s*",
+                r"(?:\"[^\"\s]{6,}\"|'[^'\s]{6,}'|[^\s\"'&;,<>]{6,})")
 _AUTH = re.compile(r"(?i)\b(authorization\s*:\s*(?:bearer|basic|token)\s+)[^\s\"']+")
 _URL_USERINFO = re.compile(r"(://)[^/\s:@]+:[^/\s@]+@")
 
@@ -44,7 +93,7 @@ def redact(text: str) -> str:
         text = rx.sub(f"<redacted {kind}>", text)
     text = _AUTH.sub(r"\1<redacted>", text)
     text = _URL_USERINFO.sub(r"\1<redacted>@", text)
-    return _KEYED.sub(lambda m: m.group(0) if "<redacted" in m.group(2) else m.group(1) + "<redacted>", text)
+    return _KEYED.sub(lambda name, value: name + value if "<redacted" in value else name + "<redacted>", text)
 
 
 def visible(text: str) -> str:
