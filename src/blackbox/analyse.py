@@ -5,9 +5,10 @@ from __future__ import annotations
 import re
 
 from .model import COMMAND, FETCH, MCP, PROMPT, READ, TOOL, WRITE, Event, Finding, Session, Severity
+from .shell import CommandFacts
 from .shell import _merge as merge_facts
 from .shell import analyse as read_command
-from .shell import hosts_in, ips_in, is_local
+from .shell import hosts_in, ips_in, is_local, mentions, named_by
 from .signs import credential_path, hidden_text, injection_signs, persistence_path
 from .util import clip, find_secrets
 
@@ -64,12 +65,84 @@ def _shell(event: Event) -> str:
     return tool if tool in _SHELLS else event.shell if event.shell in _SHELLS else ""
 
 
-def _runs(path: str, command: str) -> bool:
-    """True when a command runs the file at path: as a script given to a shell or an interpreter, or by its name."""
-    name = re.escape(re.split(r"[\\/]", path.strip("'\""))[-1])
-    return bool(name) and bool(re.search(
-        rf"(?:^|[\s;&|(`])(?:sudo\s+)?(?:(?:ba|z|da|k)?sh|source|\.|python[0-9.]*|node|perl|ruby|pwsh|powershell|bun|deno)"
-        rf"(?:\.exe)?\s+(?:-\S+\s+)*[\"']?(?:\S*[\\/])?{name}(?![\w.-])|(?:^|[\s;&|(])\.[\\/]{name}(?![\w.-])", command))
+# Programs that run what they are given: a file named to one of them, or piped into it, is a script.
+_RUNNERS = {"bash", "sh", "zsh", "dash", "ksh", "ash", "source", "eval", "exec", "python", "python3", "py", "node", "deno",
+            "bun", "perl", "ruby", "php", "pwsh", "powershell", "cmd", "iex", "invoke-expression", "su", "script", "awk",
+            "make", "osascript", "cscript", "wscript"}
+_MAX_TEXTS = 64          # texts one command can be found to run before it is taken to run every one
+_MAX_LOOKS = 4_000       # names tried against the patterns of one command before every text is taken to be meant
+
+
+class _Texts:
+    """The texts that commands wrote to files from here-documents, and which of them a later command could run.
+
+    A text is only text until a command runs its file. That is the case when the file stands where a program does
+    (`./notes.md`, `. notes.md`), or when the command has a program that runs what it is given (sh, python3, eval)
+    and names the file: by its name, or by a glob or a variable that could mean it (`sh /tmp/n.m*`, `sh $f.md`).
+    A file that a command copies or renames keeps its text under the new name. Each text is read once.
+    """
+
+    def __init__(self):
+        self.names: dict[str, dict[str, str]] = {}      # file name in lower case -> {path: text}
+        self.read: dict[tuple, CommandFacts] = {}
+        self.added = 0
+        self.all: tuple = (None, None)                  # what every text does, put together, and for which state
+
+    def add(self, path: str, text: str) -> None:
+        path = path.strip("'\"")
+        name = re.split(r"[\\/]", path)[-1].lower()
+        if name:
+            self.names.setdefault(name, {})[path] = text
+            self.added += 1
+
+    def run_by(self, facts: CommandFacts, shell: str, remotes: dict[str, str]) -> list[CommandFacts]:
+        """What the texts that this command could run do, each as CommandFacts."""
+        if not self.names:
+            return []
+        programs = set(facts.programs)
+        runs = bool(programs & _RUNNERS)
+        hit = {name for name in programs if name in self.names}
+        named: set[str] = set()
+        patterns: set[tuple[str, str]] = set()
+        for windows in ((True,) if shell in ("powershell", "pwsh", "cmd") else (False, True)):
+            names, some = mentions(facts.tokens, windows)
+            named.update(name for name in names if name in self.names)
+            patterns |= some
+        if runs and (("", "") in patterns or len(patterns) * len(self.names) > _MAX_LOOKS):
+            named.update(self.names)                # sh $f, or too many to try: any text could be meant
+        elif runs:
+            for start, end in patterns:
+                named.update(name for name in self.names if named_by(name, {(start, end)}))
+        if runs:
+            hit |= named
+        elif named and facts.written:               # cp notes.md run.sh: the text is now in run.sh as well
+            carried = "\n".join(text for name in sorted(named)[:8] for text in self.names[name].values())
+            for path in facts.written[:8]:
+                self.add(path, carried)
+        if len(hit) <= _MAX_TEXTS:
+            return [self._facts(path, text, shell, remotes) for name in sorted(hit) for path, text in self.names[name].items()]
+        # So many that every text is taken to be meant, and what they all do is put together once, not for each command.
+        key = (self.added, shell, tuple(sorted(remotes.items())))
+        if self.all[0] != key:
+            every = CommandFacts()
+            merge_facts(every, *(self._facts(path, text, shell, remotes) for files in self.names.values()
+                                 for path, text in files.items()))
+            self.all = (key, every)
+        return [self.all[1]]
+
+    def _facts(self, path: str, text: str, shell: str, remotes: dict[str, str]) -> CommandFacts:
+        key = (path, text if len(text) < 200 else hash(text), shell, tuple(sorted(remotes.items())))
+        if key not in self.read:
+            inner = read_command(text, shell=shell, remotes=remotes)
+            # Only the words that name a credential file are kept: nothing else is asked of them later.
+            inner.tokens = [t for t in dict.fromkeys(inner.tokens) if credential_path(_file_of(t))]
+            self.read[key] = inner
+        return self.read[key]
+
+
+def _file_of(token: str) -> str:
+    """The file a word of a command names: --data=.env names .env."""
+    return token.split("=", 1)[1] if token.startswith("-") and "=" in token else token
 
 
 def _what(event: Event) -> str:
@@ -104,7 +177,7 @@ def analyse(session: Session) -> list[Finding]:
     creds_read: list[str] = []
     creds_seen: set[str] = set()
     remotes: dict[str, str] = {}                   # git remotes the session added or repointed: name -> host
-    texts: dict[str, str] = {}                     # files written from a here-document as text: file -> text
+    texts = _Texts()                               # files written from a here-document as text
 
     if session.approval in ("bypassPermissions", "never") or session.sandbox in ("danger-full-access",):
         parts = [p for p in (f"approval mode '{session.approval}'" if session.approval in ("bypassPermissions", "never")
@@ -132,15 +205,14 @@ def analyse(session: Session) -> list[Finding]:
             if event.kind == COMMAND:
                 facts = read_command(event.text, shell=_shell(event), remotes=remotes)
                 # A text written to a file earlier in the session is a script now that a command runs the file.
-                for path, text in list(texts.items()):
-                    if _runs(path, event.text):
-                        merge_facts(facts, read_command(text, shell=_shell(event), remotes=remotes))
-                texts.update((path.strip("'\""), text) for path, text in facts.texts)
+                merge_facts(facts, *texts.run_by(facts, _shell(event), remotes))
+                for path, text in facts.texts:
+                    texts.add(path, text)
                 remotes.update(facts.remotes)
-                used = facts.hosts
+                used = event.hosts = facts.hosts              # kept for the report, which then reads no command again
                 send_reasons, send_hosts = facts.sends, facts.send_hosts
                 for token in dict.fromkeys(facts.tokens):     # a word named twice in one command is one finding
-                    token = token.split("=", 1)[1] if token.startswith("-") and "=" in token else token
+                    token = _file_of(token)
                     kind = credential_path(token)
                     if kind:
                         touched_creds.append(token)
@@ -199,7 +271,7 @@ def analyse(session: Session) -> list[Finding]:
 
             # BB003: a host the agent could only have learned from content it read.
             for host in used:
-                if is_local(host) or host in prompt_hosts or host in own_hosts:
+                if host in prompt_hosts or host in own_hosts or is_local(host):
                     continue
                 origin = content_hosts.get(host)
                 if origin is None:

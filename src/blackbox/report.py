@@ -42,7 +42,8 @@ def stats(session: Session) -> dict:
     hosts: Counter = Counter()
     for e in session.events:
         if e.kind == COMMAND:
-            hosts.update(redact(h) for h in read_command(e.text).hosts if not is_local(h))
+            named = e.hosts if e.hosts is not None else read_command(e.text, e.shell).hosts     # read once, by the rules
+            hosts.update(redact(h) for h in named if not is_local(h))
         elif e.kind in (FETCH, MCP):
             hosts.update(redact(h) for h in hosts_in(e.text) if not is_local(h))
     return {
