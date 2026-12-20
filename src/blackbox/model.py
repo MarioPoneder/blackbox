@@ -75,6 +75,7 @@ class Session:
     skipped_lines: int = 0         # lines that could not be read
     unread_scripts: int = 0        # scripts that ran tools in a way blackbox could not follow (Codex code mode)
     clock: str = "log"             # "log": times come from the log; "file": only the file time is known
+    notes: list[str] = field(default_factory=list)      # what a reader should know about how the logs were put together
 
     def add(self, event: Event) -> Event:
         event.seq = len(self.events)

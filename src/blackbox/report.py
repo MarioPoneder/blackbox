@@ -126,6 +126,7 @@ def render_text(results: list[tuple[Session, list[Finding]]], clock: Clock, show
             continue
         out.append(_header(session, clock, show))
         out.append("  " + _stat_line(session))
+        out += [f"  note: {clip(note, 300)}" for note in session.notes]
         for f in findings[:4]:
             times = f" ({f.count} times)" if f.count > 1 else ""
             out.append(f"  {f.severity.value.upper():<9} {clock.time(f.ts)}  {show.text(clip(f.title, 150))}{times}")
@@ -139,6 +140,11 @@ def render_text(results: list[tuple[Session, list[Finding]]], clock: Clock, show
         out.append(f"{_plural(len(unread), 'session')} with no findings ran scripts blackbox could not follow, so "
                    f"commands may be missing there: {', '.join(_id(s) for s in unread[:6])}"
                    + (f" and {len(unread) - 6} more" if len(unread) > 6 else ""))
+    noted = [s for s, findings in results if s.notes and not findings]
+    if noted:
+        out.append(f"{_plural(len(noted), 'session')} with no findings {'has' if len(noted) == 1 else 'have'} a note about "
+                   f"how the logs were read. `blackbox timeline` shows it: {', '.join(_id(s) for s in noted[:6])}"
+                   + (f" and {len(noted) - 6} more" if len(noted) > 6 else ""))
     if not results:
         out.append("No sessions found. Try --since all, or --home to read another home folder.")
     return "\n".join(out).rstrip() + "\n"
@@ -168,6 +174,7 @@ def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, 
                    + (f" and {len(session.paths) - 3} more" if len(session.paths) > 3 else ""))
         if session.skipped_lines:
             out.append(f"- Lines skipped because they could not be read: {session.skipped_lines}")
+        out += [f"- Note: {clip(note, 300)}" for note in session.notes]
         if session.unread_scripts:
             short = _typed_id(session)
             out.append(f"- Scripts not followed: {session.unread_scripts}. Each ran tools in a way blackbox cannot read "
@@ -216,6 +223,7 @@ def to_dict(results: list[tuple[Session, list[Finding]]], clock: Clock, show: Pa
             "agent_version": redact(s.version), "approval": redact(s.approval), "sandbox": redact(s.sandbox), "clock": s.clock,
             "start": clock.iso(s.start), "end": clock.iso(s.end),
             "logs": [show(p) for p in s.paths], "skipped_lines": s.skipped_lines, "unread_scripts": s.unread_scripts,
+            "notes": [redact(note) for note in s.notes],
             "stats": stats(s),
             "findings": [{"rule": f.rule, "severity": f.severity.value, "time": clock.iso(f.ts),
                           "title": show.text(redact(f.title)), "evidence": show.text(redact(f.evidence)),
@@ -246,7 +254,7 @@ def render_list(sessions: list[Session], clock: Clock, show: PathDisplay) -> str
 
 def render_timeline(session: Session, findings: list[Finding], clock: Clock, show: PathDisplay,
                     verbose: bool = False) -> str:
-    out = [_header(session, clock, show), "  " + _stat_line(session), ""]
+    out = [_header(session, clock, show), "  " + _stat_line(session), *(f"  note: {clip(n, 300)}" for n in session.notes), ""]
     by_event: dict[int, list[Finding]] = {}
     for f in findings:
         by_event.setdefault(f.seq, []).append(f)

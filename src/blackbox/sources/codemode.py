@@ -27,7 +27,16 @@ _WORDS = {"true": True, "false": False, "null": None, "undefined": None}
 # Using one of these can run code, or reach a tool, that the script text does not show.
 _DYNAMIC = {"eval", "Function", "import", "require", "Reflect", "Proxy", "globalThis", "constructor", "ALL_TOOLS"}
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
-_PLAIN = {'"': re.compile(r'[^"\\\n]+'), "'": re.compile(r"[^'\\\n]+"), "`": re.compile(r"[^`\\$]+")}
+# JavaScript ends a line, and with it a // comment, at LF, CR, U+2028 and U+2029. A quoted string may hold the last two.
+_LINE_END = re.compile(r"[\n\r\u2028\u2029]")
+_LINE_ENDS = "\n\r\u2028\u2029"
+_SPACE = " \t\n\v\f\r\u00a0\u2028\u2029\ufeff"
+_PLAIN = {'"': re.compile(r'[^"\\\n\r]+'), "'": re.compile(r"[^'\\\n\r]+"), "`": re.compile(r"[^`\\$]+")}
+# After one of these words a "/" starts a regular expression. After any other name it divides.
+_BEFORE_REGEX = {"return", "typeof", "void", "delete", "in", "of", "instanceof", "new", "throw", "case", "do", "else",
+                 "yield", "await"}
+_HEADS = {"if", "while", "for", "with"}     # if (x) /re/.test(s): after the bracket of one of these a statement begins
+_MAX_HELPERS = 64         # stored helpers whose reading is remembered
 _MAX_DEPTH = 40           # brackets inside brackets in one argument. Deeper than this was not written to be read.
 _MAX_SCRIPT = 2_000_000   # characters
 _PAIRS = {"(": ")", "[": "]", "{": "}"}
@@ -57,14 +66,17 @@ class _Stop(Exception):
     """The text does not read as JavaScript, as far as this file reads JavaScript."""
 
 
-def read_script(source: str, stored: dict | None = None) -> Script:
-    """The tool calls a script makes. `stored` carries store(key, value) from one script of a session to the next."""
+def read_script(source: str, stored: dict | None = None, helpers: dict | None = None) -> Script:
+    """The tool calls a script makes. `stored` carries store(key, value) from one script of a session to the next.
+
+    `helpers` remembers what each stored helper was read as, so a helper is read once however often it is run.
+    """
     script = Script()
     if len(source) > _MAX_SCRIPT:
         script.opaque = True
         return script
     try:
-        _Reader(source, script, {} if stored is None else stored).scan(0, len(source), 0)
+        _Reader(source, script, {} if stored is None else stored, {} if helpers is None else helpers).scan(0, len(source), 0)
     except (_Stop, RecursionError):
         script.opaque = True
     return script
@@ -82,8 +94,8 @@ def known(value: object) -> bool:
 
 
 class _Reader:
-    def __init__(self, source: str, script: Script, stored: dict):
-        self.s, self.script, self.stored = source, script, stored
+    def __init__(self, source: str, script: Script, stored: dict, helpers: dict):
+        self.s, self.script, self.stored, self.helpers = source, script, stored, helpers
         self.pairs = _pairs(source)
 
     # Moving through the text
@@ -92,8 +104,8 @@ class _Reader:
         """The index after the comment that starts at i, or i when there is none."""
         s = self.s
         if s.startswith("//", i):
-            j = s.find("\n", i, end)
-            return end if j < 0 else j + 1
+            m = _LINE_END.search(s, i, end)
+            return m.end() if m else end
         if s.startswith("/*", i):
             j = s.find("*/", i, end)
             return end if j < 0 else j + 2
@@ -102,7 +114,7 @@ class _Reader:
     def space(self, i: int, end: int, semicolons: bool = True) -> int:
         """Skip white space and comments, and the semicolons between statements unless told not to."""
         s = self.s
-        skip = " \t\r\n;" if semicolons else " \t\r\n"
+        skip = _SPACE + ";" if semicolons else _SPACE
         while i < end:
             if s[i] in skip:
                 i += 1
@@ -153,7 +165,7 @@ class _Reader:
                     j += 1                                  # a line continuation
                 elif e in "1234567" or (e == "0" and j < end and s[j].isdigit()):
                     raise _Stop                             # an octal escape: what it means depends on the mode
-                elif e != "\n":
+                elif e not in _LINE_ENDS:                   # a backslash before a line end continues the line
                     out.append(_ESCAPES.get(e, e))
             elif c == "$" and s.startswith("{", j + 1):
                 close = self.closing(j + 1, end)
@@ -307,6 +319,8 @@ class _Reader:
         if depth > _MAX_DEPTH:
             raise _Stop
         s, previous, owner = self.s, "", ""
+        opened: list[str] = []      # what stood before each "(" that is still open in this piece
+        head = ""                   # what stood before the "(" that the last ")" closed. "?" when it is not known
         while True:
             i = self.space(i, end)
             if i >= end:
@@ -320,8 +334,7 @@ class _Reader:
             if not m:
                 if c == "\\":
                     self.script.opaque = True               # a name can be spelled with Unicode escapes
-                elif c == "/" and not (previous in (")", "]", "string") or previous[-1:].isalnum()
-                                       or previous[-1:] in "_$"):
+                elif c == "/" and not _divides(previous, head):
                     self.script.opaque = True               # a regular expression: its end cannot be told for sure
                 elif c == "(" and previous == "]":
                     self.script.opaque = True               # a call through a computed name, such as x["a" + "b"]()
@@ -329,6 +342,10 @@ class _Reader:
                     owner = previous                        # what the next name is a property of
                 elif c == "[" and _JOINED_NAME.match(s, i):
                     self.script.opaque = True               # a name put together from strings, such as "constr"+"uctor"
+                if c == "(":
+                    opened.append(previous)
+                elif c == ")":
+                    head = opened.pop() if opened else "?"
                 previous = c
                 i += 1
                 continue
@@ -359,10 +376,17 @@ class _Reader:
         source = self.stored.get(m.group(2)) if m else None
         if not isinstance(source, str):
             return False
-        inner = read_script(source, {})
-        if inner.opaque or inner.helpers or not inner.calls:
+        # Read once. A script can run one helper thousands of times, and a session can run it from every script.
+        if source not in self.helpers:
+            if len(self.helpers) >= _MAX_HELPERS:
+                self.helpers.clear()
+            inner = read_script(source, {})
+            followed = not (inner.opaque or inner.helpers or not inner.calls)
+            self.helpers[source] = frozenset(call.name for call in inner.calls) if followed else None
+        tools = self.helpers[source]
+        if tools is None:
             return False
-        self.script.helpers.update(call.name for call in inner.calls)
+        self.script.helpers.update(tools)
         return True
 
     def tool_use(self, i: int, end: int, depth: int) -> int:
@@ -449,9 +473,12 @@ def _pairs(s: str) -> dict[int, int]:
         elif c == "`":
             stack.append(("`", i))
             i += 1
-        elif c == "/" and s.startswith(("//", "/*"), i):
-            j = s.find("\n" if s[i + 1] == "/" else "*/", i + 2)
-            i = n if j < 0 else j + (1 if s[i + 1] == "/" else 2)
+        elif c == "/" and s.startswith("//", i):
+            m = _LINE_END.search(s, i)
+            i = m.end() if m else n
+        elif c == "/" and s.startswith("/*", i):
+            j = s.find("*/", i + 2)
+            i = n if j < 0 else j + 2
         elif c in _PAIRS:
             stack.append((_PAIRS[c], i))
             i += 1
@@ -468,6 +495,21 @@ def _pairs(s: str) -> dict[int, int]:
         else:
             i += 1
     return pairs
+
+
+def _divides(previous: str, head: str) -> bool:
+    """Whether a "/" after `previous` is certainly a division. If it may start a regular expression, the script is not followed.
+
+    A regular expression can hold a quote or a comment mark that is neither, so reading on as if it were a division
+    could take the code after it for a string: void /"/; tools.exec_command(...); //"
+    """
+    if previous in ("]", "string"):
+        return True
+    if previous == ")":
+        return head != "?" and head not in _HEADS           # (a + b) / 2 and f(x) / 2 divide. if (x) /re/ does not
+    if previous[-1:].isalnum() or previous[-1:] in "_$":
+        return previous not in _BEFORE_REGEX
+    return False
 
 
 def _char(digits: str) -> str:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .model import COMMAND, FETCH, MCP, PROMPT, READ, WRITE, Event, Finding, Session, Severity
+from .model import COMMAND, FETCH, MCP, PROMPT, READ, TOOL, WRITE, Event, Finding, Session, Severity
 from .shell import analyse as read_command
 from .shell import hosts_in, ips_in, is_local
 from .signs import credential_path, hidden_text, injection_signs, persistence_path
@@ -124,6 +124,10 @@ def analyse(session: Session) -> list[Finding]:
                     add("BB008", hit[0], f"Changed a {hit[1]}: {clip(path, 80)}", event, key=path)
         elif event.kind in (FETCH, MCP):
             used = sorted(hosts_in(event.text))
+        elif event.kind == TOOL and event.server and "://" in event.text:
+            # A tool in a namespace blackbox does not know, given a URL: something is handed to that host.
+            used = send_hosts = sorted(hosts_in(event.text))
+            send_reasons = [f"{event.tool} was given a URL"] if used else []
 
         # BB005: data leaving the machine.
         if send_reasons:

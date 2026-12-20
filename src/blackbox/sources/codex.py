@@ -14,6 +14,7 @@ What the agent did is logged in up to three ways, and a rollout can hold any mix
 
 from __future__ import annotations
 
+import filecmp
 import hashlib
 import json
 import re
@@ -21,7 +22,7 @@ from collections import deque
 from pathlib import Path
 
 from ..model import COMMAND, FETCH, MCP, PROMPT, READ, REPLY, SUBAGENT, TOOL, WRITE, Event, Session, SessionRef
-from ..util import parse_ts
+from ..util import find_secrets, parse_ts
 from .claude_code import _mtime
 from .codemode import UNKNOWN, known, read_script
 from .common import _compact, as_args, as_text, command_text, iter_jsonl, make_event, patch_paths
@@ -35,6 +36,7 @@ _KEEP = 400_000           # characters of one result that are kept. The rules re
 _CELL = re.compile(r"Script running with cell ID (\S+)")
 _SCRIPT_HEAD = re.compile(r"Script (?:completed|failed)\n(?:Wall time [^\n]*\n)?(?:Output:\n?)?")   # Codex's own lines
 _PARENT = re.compile(r'"(?:parent_thread_id|forked_from_id)"\s*:\s*"([0-9a-f-]{36})"')
+_MARK = re.compile(r'"thread_source"\s*:\s*"[^"]|"source"\s*:\s*\{\s*"subagent"')
 _AGENT_TOOLS = {"spawn_agent", "followup_task", "send_message"}
 # Tools whose every call Codex records itself, as a CommandExecution, a FileChange, an McpToolCall, a web fetch or an
 # ImageView. Input typed into a running command with write_stdin, among others, is not recorded.
@@ -47,60 +49,106 @@ _INSTRUCTIONS = re.compile(r"# AGENTS\.md instructions for ([^\n]*)\n")
 
 # Finding sessions
 
-def _meta(path: Path) -> tuple[str, str]:
-    """(thread id, parent thread id) from the first line of a rollout. Either may be ''."""
+def _meta(path: Path) -> tuple[str, str, bool]:
+    """(thread id, parent thread id, marked) from the first line of a rollout. Either ID may be ''.
+
+    `marked` is true when the line says where the thread came from, as current Codex does: thread_source, or a
+    source that names the sub-agent.
+    """
     try:
         with path.open("rb") as fh:
             line = fh.readline(_FIRST_LINE).decode("utf-8", errors="replace")
     except OSError:
-        return "", ""
+        return "", "", False
     try:
         obj = json.loads(line)
         payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
         if obj.get("type") not in (None, "session_meta") or not isinstance(payload, dict):
-            return "", ""
+            return "", "", False
         parent = payload.get("parent_thread_id") or payload.get("forked_from_id")
-        return (str(payload.get("id") or ""), parent if isinstance(parent, str) else "")
+        source, thread = payload.get("source"), payload.get("thread_source")
+        marked = (isinstance(thread, str) and bool(thread)) or (isinstance(source, dict) and "subagent" in source)
+        return (str(payload.get("id") or ""), parent if isinstance(parent, str) else "", marked)
     except (ValueError, AttributeError, RecursionError):
+        if not line.lstrip().startswith('{"timestamp"'):
+            return "", "", False
         m = _PARENT.search(line)   # a first line too long to read whole still names the parent near its start
-        return "", m.group(1) if m and line.lstrip().startswith('{"timestamp"') else ""
+        return "", m.group(1) if m else "", bool(_MARK.search(line))
 
 
 def discover(home: Path, environ: dict) -> list[SessionRef]:
+    """One session per thread a person started, with the threads that Codex marks as grown out of it.
+
+    A rollout is known by the ID in its file name, as Codex names it. What a file says about itself inside does not
+    change which session it is: a file that claims another session's ID does not take that session's place, and
+    two files under one ID are two sessions unless they are the same file twice. A thread joins the session it
+    names as its parent only when its first line carries Codex's own mark of where it came from, and the session
+    then says so in a note.
+    """
     base = Path(environ["CODEX_HOME"]) if environ.get("CODEX_HOME") else home / ".codex"
-    threads: dict[str, tuple[list[Path], str]] = {}     # thread id -> (its files, parent thread id)
+    files: dict[str, list[tuple[Path, str, bool]]] = {}     # thread id -> (file, parent thread id, marked by Codex)
     for folder in ("sessions", "archived_sessions"):
         root = base / folder
         if not root.is_dir():
             continue
         for path in sorted(root.rglob("rollout-*.jsonl")):
             m = _ID.search(path.stem)
-            own, parent = _meta(path)
-            # Two files can name the same thread, for example a copy in archived_sessions. Both are read.
-            # A session is known by the ID in its file name, as on main, whatever its first line says.
-            threads.setdefault(m.group(1) if m else path.stem, ([], parent))[0].append(path)
+            _, parent, marked = _meta(path)
+            claims = files.setdefault(m.group(1) if m else path.stem, [])
+            if not any(_same_file(path, other) for other, _, _ in claims):   # a copy in archived_sessions is read once
+                claims.append((path, parent, marked))
 
     def root_of(tid: str) -> str:
         seen = set()
-        while tid not in seen and threads[tid][1] in threads:
+        while tid not in seen and len(files[tid]) == 1 and files[tid][0][2] and len(files.get(files[tid][0][1], ())) == 1:
             seen.add(tid)
-            tid = threads[tid][1]
+            tid = files[tid][0][1]
         return tid
 
-    refs: dict[str, SessionRef] = {}
-    for tid, (paths, _) in threads.items():         # sorted by path, so in the order the threads began
-        root = root_of(tid)
-        ref = refs.setdefault(root, SessionRef(AGENT, root, list(threads[root][0]), 0.0))
-        if tid != root:
-            ref.paths.extend(paths)
-        ref.mtime = max([ref.mtime, *map(_mtime, paths)])
+    refs: dict[tuple[str, int], SessionRef] = {}
+    joined: dict[tuple[str, int], int] = {}
+    for tid, claims in files.items():               # sorted by path, so in the order the threads began
+        root = root_of(tid) if len(claims) == 1 else tid
+        for n, (path, parent, marked) in enumerate(claims):
+            key = (root, n)
+            ref = refs.get(key)
+            if ref is None:
+                first = files[root][n][0]
+                ref = refs[key] = SessionRef(AGENT, root, [first], _mtime(first), {"notes": []})
+            if tid != root:
+                ref.paths.append(path)
+                joined[key] = joined.get(key, 0) + 1
+            else:
+                if len(claims) > 1:
+                    ref.extra["notes"].append(f"{len(claims)} files with different content carry this session ID. "
+                                              "Each is read as a session of its own")
+                if parent and parent != tid:
+                    known = parent[:8] if _ID.fullmatch(parent) else "another thread"
+                    why = ("no rollout of that thread was found" if parent not in files
+                           else "more than one file carries that ID" if len(files[parent]) > 1
+                           else "more than one file carries this ID" if len(claims) > 1
+                           else "it does not carry Codex's mark of where it came from" if not marked
+                           else "the threads name each other")
+                    ref.extra["notes"].append(f"This rollout names {known} as its parent thread. It is read on its own: {why}")
+            ref.mtime = max(ref.mtime, _mtime(path))
+    for key, count in joined.items():
+        refs[key].extra["notes"].append(
+            f"{count} other {'rollout names' if count == 1 else 'rollouts name'} this session as the parent thread and "
+            f"{'is' if count == 1 else 'are'} read as part of it. The log list says which")
     return list(refs.values())
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return a.stat().st_size == b.stat().st_size and filecmp.cmp(a, b, shallow=False)
+    except OSError:
+        return False
 
 
 # Reading one session
 
 def parse(ref: SessionRef) -> Session:
-    session = Session(AGENT, ref.id, list(ref.paths))
+    session = Session(AGENT, ref.id, list(ref.paths), notes=list(ref.extra.get("notes", [])))
     events: list[Event] = []
     seen: set[tuple] = set()                        # a forked thread starts with a copy of its parent's items
     for n, path in enumerate(ref.paths):
@@ -126,6 +174,7 @@ class _Thread:
         self.last: dict[str, Event] = {}            # call id -> the event a late result belongs to
         self.cells: dict[str, Event] = {}           # cell id -> the event of a script that is still running
         self.stored: dict = {}                      # store(key, value) made by earlier scripts
+        self.helpers: dict = {}                     # what each stored helper was read as
         self.awaiting: dict[str, deque[Event]] = {}     # command text -> events written in a script, not yet run
         self.skipped = ""                           # a user message that was taken for Codex's own context
         self.echo = ("", "")                        # (where the last prompt came from, its text)
@@ -157,8 +206,9 @@ class _Thread:
                     continue
             if kind == "session_meta":
                 if first:   # a forked thread repeats its parent's first line as its second
-                    self.sub = _helper_thread(payload, self.sub or bool(payload.get("parent_thread_id")
-                                                                        or payload.get("forked_from_id")))
+                    # A thread that joined another session is a helper's unless it says a person made it. A
+                    # thread read on its own is a helper's only when it says so itself: naming a parent is not enough.
+                    self.sub = _helper_thread(payload, self.sub)
                     if not self.sub or not session.cwd:
                         session.cwd = session.cwd or str(payload.get("cwd") or "")
                         session.version = session.version or str(payload.get("cli_version") or "")
@@ -282,13 +332,13 @@ class _Thread:
                          paths=[args["path"]] if isinstance(args.get("path"), str) else [], args=args)
         event = make_event(name, args, namespace=namespace if namespace.startswith("mcp__") else "", ts=ts)
         if namespace and event.kind == TOOL:
-            event.tool = f"{namespace}.{name}"
+            event.tool, event.server = f"{namespace}.{name}", namespace    # analyse() reads the hosts such a call names
         return event
 
     # Code mode
 
     def script(self, call_id: str, source: str, ts) -> None:
-        script = read_script(source, self.stored)
+        script = read_script(source, self.stored, self.helpers)
         state = {"id": call_id, "source": source, "ts": ts, "opaque": script.opaque, "helpers": script.helpers,
                  "events": [], "held": [], "queue": deque(), "items": 0}
         for call in script.calls:
@@ -327,13 +377,15 @@ class _Thread:
         if state["opaque"] or helpers_left:
             state["events"].append(self.add(Event(
                 TOOL, ts=state["ts"], tool="exec", text=state["source"], note="script not followed")))
+        elif not state["events"] or _holds_new_secret(state["source"], state["events"]):
+            # The script itself is the event, as it was before blackbox read scripts: one that reached no tool is
+            # still something the agent ran, and a credential written in it is in the log whatever became of it.
+            state["events"].append(self.add(Event(TOOL, ts=state["ts"], tool="exec", text=state["source"])))
         if state["opaque"] or held or helpers_left:
             self.session.unread_scripts += 1
         cell = _CELL.match(output or "")
         output = _SCRIPT_HEAD.sub("", output or "", count=1) if not cell else output
         readers = [e for e in state["events"] if e.kind != WRITE]
-        if output and not readers and not state["events"]:
-            readers = [self.add(Event(TOOL, ts=state["ts"], tool="exec", text=state["source"]))]
         if readers:
             self.last[state["id"]] = readers[-1]
             if cell:
@@ -486,7 +538,8 @@ def _helper_thread(meta: dict, default: bool) -> bool:
     """Whether a thread is a sub-agent or a reviewer, as its first line says. A thread a person forked is theirs.
 
     Current rollouts say where a thread came from: thread_source "user", "subagent" or "guardian_review", and a
-    source that names the sub-agent. Older ones say neither, and then a thread with a parent is a helper's.
+    source that names the sub-agent. Older ones say neither. Such a thread is read as a session of its own, with
+    its prompts and its settings, as blackbox read every rollout before it knew about threads.
     """
     source, thread = meta.get("source"), meta.get("thread_source")
     if isinstance(source, dict) and "subagent" in source:
@@ -502,6 +555,12 @@ def _digest(item: dict) -> str:
     except (TypeError, ValueError, RecursionError):
         return ""
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def _holds_new_secret(source: str, events: list[Event]) -> bool:
+    """True when the script's text holds a credential that none of the events read from it shows."""
+    found = {fingerprint for _, fingerprint in find_secrets(source)}
+    return bool(found) and not found <= {fp for e in events for _, fp in find_secrets(e.text)}
 
 
 def _recorded(tool: str) -> bool:
