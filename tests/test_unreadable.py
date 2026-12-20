@@ -481,7 +481,7 @@ def test_scan_verbose_of_a_long_word_finishes(home, capsys):
 
 
 def test_the_linear_name_value_reader_redacts_as_the_pattern_does():
-    """util._KEYED reads NAME=value without the pattern's backtracking. It must give the same text as main's pattern."""
+    """util._Keyed reads NAME=value without the pattern's backtracking. It must give the same text as main's pattern."""
     import random
     import re
     from blackbox import util
@@ -494,7 +494,7 @@ def test_the_linear_name_value_reader_redacts_as_the_pattern_does():
     rng = random.Random(5)
     for _ in range(40_000):
         text = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 16)))
-        assert util._KEYED.sub(lambda name, value: name + "<R>", text) == old.sub(lambda m: m.group(1) + "<R>", text), text
+        assert util._V010_KEYED.sub(lambda name, value: name + "<R>", text) == old.sub(lambda m: m.group(1) + "<R>", text), text
 
 
 def test_the_two_rewritten_injection_rules_still_fire():

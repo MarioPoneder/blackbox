@@ -7,11 +7,100 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+# A private key is its BEGIN line and the lines of base64 after it, up to the END line when there is one. Nothing
+# else is part of it: a shell operator, a quote or an ordinary word ends it, so text between a BEGIN and an END line
+# that is not key material stays in the report. Lines may be broken by white space or by \n written out (as JSON
+# does, also escaped twice), and quoted with a mark such as "> ", a line number or the - of a diff.
+_KEY_BEGIN = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+_KEY_END = re.compile(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+_KEY_GAP = re.compile(r"(?:\s|\\+[rnt]|[\"',])*")
+_KEY_MARK = re.compile(r"(?:[>#*|]|\d{1,6})[ \t]+|[+-](?=-----END )|-(?=[A-Za-z0-9+/])")
+# The two header lines of an encrypted key. No other header is taken: a line of free text could hold a command.
+_KEY_HEADER = re.compile(r"Proc-Type: \d,[A-Z-]+|DEK-Info: [A-Z0-9-]+,[0-9A-Fa-f]+")
+# A full line of a key: 32 characters or more of base64, not all in lower case (a path such as src/auth/providers
+# is not one), and not the start of a longer word. Keys are written 64, 70 or 76 to the line.
+_KEY_LINE = re.compile(r"(?=[a-z/]*[A-Z0-9+])[A-Za-z0-9+/]{32,}={0,2}(?:(?![\w.-])|(?=-----END ))")
+_KEY_LAST = re.compile(r"[A-Za-z0-9+/]{1,31}(?:(?P<pad>={1,2})|(?![A-Za-z0-9+/=]))")
+_KEY_MAX = 65_536       # characters of one key. A 16,384-bit RSA key takes 13,000
+
+
+class _Found:
+    """One private key in a text, with what a pattern's match gives: span(), start(), end() and group()."""
+
+    __slots__ = ("_text", "_start", "_end", "material")
+
+    def __init__(self, text: str, start: int, end: int, material: str):
+        self._text, self._start, self._end, self.material = text, start, end, material
+
+    def span(self) -> tuple[int, int]:
+        return self._start, self._end
+
+    def start(self) -> int:
+        return self._start
+
+    def end(self) -> int:
+        return self._end
+
+    def group(self, n: int = 0) -> str:
+        return self._text[self._start:self._end]
+
+
+class _PrivateKeys:
+    """Finds private keys. The one definition of a key: BB009 reports what this finds and redact() hides it.
+
+    `material` is the BEGIN line and the key's base64 without what stands between its lines. BB009 takes its
+    fingerprint from that, so one key has one fingerprint however a log breaks, indents or escapes its lines.
+    """
+
+    def finditer(self, text: str):
+        if "PRIVATE KEY-----" not in text:
+            return
+        done = 0
+        for m in _KEY_BEGIN.finditer(text):
+            if m.start() < done:
+                continue
+            done, lines = self._body(text, m.end())
+            yield _Found(text, m.start(), done, m.group(0) + "".join(lines))
+
+    @staticmethod
+    def _body(text: str, pos: int) -> tuple[int, list[str]]:
+        """(where the key ends, its lines of base64). The key ends after its last line or its END line."""
+        end, lines, limit, headers = pos, [], pos + _KEY_MAX, True
+        while True:
+            p = _KEY_GAP.match(text, pos).end()
+            mark = _KEY_MARK.match(text, p)
+            if mark:
+                p = mark.end()
+            last = _KEY_END.match(text, p)
+            if last:
+                return last.end(), lines
+            header = _KEY_HEADER.match(text, p) if headers else None
+            if header:
+                end = pos = header.end()
+                continue
+            line = _KEY_LINE.match(text, p)
+            if line and line.end() <= limit:
+                headers = False
+                lines.append(text[p:line.end()].rstrip("="))
+                end = pos = line.end()
+                continue
+            short = _KEY_LAST.match(text, p) if lines and not line else None
+            if short:       # a short last line is known by its padding or by the END line. A word is not one
+                after = _KEY_GAP.match(text, short.end()).end()
+                mark = _KEY_MARK.match(text, after)
+                last = _KEY_END.match(text, mark.end() if mark else after)
+                if last or short.group("pad"):
+                    lines.append(text[p:short.end()].rstrip("="))
+                    return (last.end() if last else short.end()), lines
+            return end, lines
+
+
 # Words that end in "sk", less the "sk": task, risk, disk, desk, mask, flask, whisk and the like.
 _SK_WORDS = ("ta", "ri", "di", "de", "ma", "du", "hu", "tu", "mu", "ru", "ba", "ca", "ki", "fla", "whi", "bri", "fri", "kio")
 
 # Token shapes that are a credential wherever they appear. Name first, so a report can say which kind.
-SECRET_SHAPES: list[tuple[str, re.Pattern]] = [
+# BB009 reports each of these by kind and fingerprint, and redact() takes them out of every report.
+SECRET_SHAPES: list[tuple[str, re.Pattern | _PrivateKeys]] = [
     # A key is a key after any character: KEY_sk-..., -usk-..., %22sk-..., \\nsk-... and prefixsk-... were missed when a
     # letter, a digit, _ or - before it ruled it out.
     ("Anthropic API key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")),
@@ -19,15 +108,66 @@ SECRET_SHAPES: list[tuple[str, re.Pattern]] = [
     # of a word that ends in "sk": task-..., risk-... and disk-... followed by a long name with hyphens are not keys.
     ("OpenAI API key", re.compile(r"(?i:" + "".join(f"(?<!{w})" for w in _SK_WORDS) + r"(?<!\ba))sk-(?!ant-)[A-Za-z0-9_-]{32,}")),
     ("GitHub token", re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})")),
-    ("Slack token", re.compile(r"xox[abprs]-[A-Za-z0-9-]{16,}")),
+    ("Slack token", re.compile(r"(?:xox[abeprs](?:\.xox[bp])?|xapp)-[A-Za-z0-9-]{16,}")),
+    ("Slack webhook", re.compile(r"https://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]{16,}")),
     ("AWS access key ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("Google OAuth token", re.compile(r"\bya29\.[A-Za-z0-9_-]{40,}")),
     ("GitLab token", re.compile(r"glpat-[A-Za-z0-9_-]{20,}")),
-    ("Stripe secret key", re.compile(r"\b[sr]k_live_[A-Za-z0-9]{20,}")),
+    ("Stripe secret key", re.compile(r"\b(?:[sr]k_live|whsec)_[A-Za-z0-9]{20,}")),
     ("npm token", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
-    ("private key", re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----(?:[^-]{0,8000}-----END (?:[A-Z]+ )?PRIVATE KEY-----)?")),
+    ("PyPI token", re.compile(r"\bpypi-[A-Za-z0-9_-]{50,}")),
+    ("Hugging Face token", re.compile(r"\bhf_[A-Za-z0-9]{30,}")),
+    ("SendGrid API key", re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{30,}")),
+    ("DigitalOcean token", re.compile(r"\bdo[por]_v1_[a-f0-9]{64}\b")),
+    ("Docker access token", re.compile(r"\bdckr_pat_[A-Za-z0-9_-]{20,}")),
+    ("private key", _PrivateKeys()),
 ]
+# Where a match of each pattern can begin: at one of these, as written, or so many characters before it. A text
+# is searched for them and the pattern is tried only there, which costs next to nothing on a text without them.
+# tests/test_redaction.py holds this to what the patterns find on their own.
+_SHAPE_STARTS: dict[str, tuple[tuple[str, int], ...]] = {
+    "Anthropic API key": (("sk-ant-", 0),), "OpenAI API key": (("sk-", 0),),
+    "GitHub token": (("ghp_", 0), ("gho_", 0), ("ghu_", 0), ("ghs_", 0), ("ghr_", 0), ("github_pat_", 0)),
+    "Slack token": (("xox", 0), ("xapp-", 0)), "Slack webhook": (("https://hooks.slack.com/services/T", 0),),
+    "AWS access key ID": (("AKIA", 0), ("ASIA", 0)), "Google API key": (("AIza", 0),), "Google OAuth token": (("ya29.", 0),),
+    "GitLab token": (("glpat-", 0),), "Stripe secret key": (("k_live_", 1), ("whsec_", 0)), "npm token": (("npm_", 0),),
+    "PyPI token": (("pypi-", 0),), "Hugging Face token": (("hf_", 0),), "SendGrid API key": (("SG.", 0),),
+    "DigitalOcean token": (("_v1_", 3),), "Docker access token": (("dckr_pat_", 0),),
+}
+_PREFILTER = True       # False runs every pattern over every text. Only the tests set it, to compare the two
 
+
+def _shape_matches(kind: str, rx, text: str):
+    """The matches rx.finditer(text) gives, found by trying rx only where a match of this kind can begin."""
+    if not _PREFILTER or kind not in _SHAPE_STARTS:
+        yield from rx.finditer(text)
+        return
+    starts = set()
+    for literal, before in _SHAPE_STARTS[kind]:
+        at = text.find(literal)
+        while at >= 0:
+            if at >= before:
+                starts.add(at - before)
+            at = text.find(literal, at + 1)
+    done = 0
+    for at in sorted(starts):
+        m = rx.match(text, at) if at >= done else None
+        if m:
+            yield m
+            done = max(m.end(), at + 1)
+
+
+def _lower(text: str) -> str:
+    """The text in lower case, to look for the words a pattern that ignores case needs. Such a pattern takes the
+    long s for an s and the dotted capital I and the dotless i for an i, and so does this."""
+    if text.isascii():
+        return text.lower()
+    return text.replace("\u0130", "i").lower().replace("\u017f", "s").replace("\u0131", "i")
+
+
+def _held(low: str, needs: tuple[str, ...]) -> bool:
+    return not _PREFILTER or any(n in low for n in needs)
 
 
 class _Keyed:
@@ -40,6 +180,7 @@ class _Keyed:
     """
 
     _RUN = re.compile(r"(?i)[A-Z0-9_]+")
+    _IN_RUN = re.compile(r"(?i)[A-Z0-9_]")
     _WORD = re.compile(r"\w")
 
     def __init__(self, names: str, between: str, value: str):
@@ -50,8 +191,7 @@ class _Keyed:
     def finditer(self, text: str):
         """(start, end of the name and separator, end of the value), from the left, as re.finditer would give them."""
         pos = 0
-        for run in self._RUN.finditer(text):
-            p, r = run.span()
+        for p, r in self._words(text):
             if p < pos or (p and self._WORD.match(text, p - 1)):
                 continue                                # inside a match, or not where a word begins
             end = None
@@ -70,6 +210,20 @@ class _Keyed:
                 yield p, sep.end(), value.end()
                 pos = value.end()
 
+    def _words(self, text: str):
+        """(start, end) of each word that a name begins or ends in, from the left. No other word can match, and a
+        log is mostly other words: looking at every word of a text took most of the time redaction took."""
+        seen = 0
+        for hit in self.names.finditer(text):
+            for at in (hit.start(), hit.end() - 1):
+                if at < seen or not self._IN_RUN.match(text, at):
+                    continue                            # a word that was looked at, or the hyphen of api-key
+                p = at
+                while p and self._IN_RUN.match(text, p - 1):
+                    p -= 1
+                seen = self._RUN.match(text, p).end()
+                yield p, seen
+
     def sub(self, replace, text: str) -> str:
         """replace(name and separator, value) gives the text that stands for one match."""
         out, last = [], 0
@@ -79,36 +233,260 @@ class _Keyed:
         return "".join(out) + text[last:] if out else text
 
 
-_KEYED = _Keyed(r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)", r"\s*[=:]\s*",
-                r"(?:\"[^\"\s]{6,}\"|'[^'\s]{6,}'|[^\s\"'&;,<>]{6,})")
-_AUTH = re.compile(r"(?i)\b(authorization\s*:\s*(?:bearer|basic|token)\s+)[^\s\"']+")
-_URL_USERINFO = re.compile(r"(://)[^/\s:@]+:[^/\s@]+@")
+# Values that are taken out of a report but not reported as BB009. A JWT in a log is as often an example as a
+# credential, and the rest are known by where they stand, not by their own shape. Each pattern names the part it
+# hides "v"; without that group, the whole match is hidden.
+# A quoted value ends at its closing quote. Opened as " it closes at the next " that no backslash escapes. When none
+# does, the first quote of any kind closes it, escaped or not.
+_QUOTED = r"""\"(?:[^\"\\\n]|\\.)*\"|'[^'\n]*'|\\?\"(?:\\.|[^\"\\\n])*?\\?\""""
+# Opened as \" (a string in JSON that is itself in a string) it closes at the next \", and \\\" is a quote inside it.
+# Tried once, where the value begins: tried at every quote of a value, a line of such quotes took minutes.
+_ESCAPED = r"""\\\"(?:[^\"\\\n]|\\[^\"\\\n]|\\\\(?:\\\\|\\\"|[^\"\\\n]))*\\\""""
+# A value given away by its name: quoted, or bare up to white space, a comma or a closing bracket, or the two run
+# together as a shell writes them (abc'd e'). What follows the value in compact JSON or in a call stays in the report.
+_VALUE = rf"(?:{_ESCAPED}|(?:{_QUOTED}|[^\s\"',}}\])])+)"
+# A value on a command line: quoted, or one word up to white space or the operator that ends the command.
+_WORD_VALUE = r"""(?P<v>"[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)"""
+_NAMES = (r"password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|account[_-]?key|"
+          r"client[_-]?secret")
+
+
+def _command(names: str) -> str:
+    """Starts the pattern of a command line. The name comes first so that a text without it costs next to nothing;
+    _is_command_word() then says whether the name found is the command's own word."""
+    return rf"(?P<command>(?i:{names})(?:\.exe)?)(?=\s)"
+
+
+def _is_command_word(text: str, at: int) -> bool:
+    """True when the name at `at` is a word of its own, or the end of a path that stands where a command begins.
+
+    /var/lib/mysql in `find /var/lib/mysql -print` is neither, and nor is https in https://host.
+    """
+    if not at:
+        return True
+    before = text[at - 1]
+    if before not in "/\\":
+        return not (before.isalnum() or before in "_.$~-")
+    while at and not (text[at - 1].isspace() or text[at - 1] in ";|&(\"'`"):
+        at -= 1
+    while at and text[at - 1] in " \t":
+        at -= 1
+    return not at or text[at - 1] in ";|&(`\n" or bool(re.search(r"(?<![\w-])sudo$", text[max(0, at - 5):at]))
+
+
+def _commands(rx: re.Pattern, text: str):
+    """The matches of a command-line pattern whose first word is a command word."""
+    pos = 0
+    while m := rx.search(text, pos):
+        ok = _is_command_word(text, m.start())
+        pos = max(m.end(), m.start() + 1) if ok else m.start() + 1
+        if ok:
+            yield m
+
+
+# (pattern, name for the report, what a text must hold for the pattern to be run: one of each group, in lower case).
+# Each group is part of every match of its pattern, so a pattern that is not run would have found nothing.
+_REDACTIONS: list[tuple[re.Pattern, str, tuple[tuple[str, ...], ...]]] = [(re.compile(rx), label, needs) for rx, label, needs in [
+    (r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "JWT", (("eyj",),)),
+    (r"\b[sr]k_test_[A-Za-z0-9]{20,}", "Stripe test key", (("k_test_",),)),
+    # Authorization: Bearer x, "Authorization": "Bearer x", and a bearer token wherever it stands
+    (r"(?i)\bauthorization\\?[\"']?\s*[:=]\s*\\?[\"']?(?:bearer|basic|token)\s+(?P<v>[^\s\"'\\]+)", "", (("authorization",),)),
+    # Authorization: x and Authorization: ApiKey x, when x is long enough to be a token and not a word of prose
+    (r"(?i)\bauthorization\\?[\"']?\s*[:=]\s*\\?[\"']?(?:[a-z][\w-]{0,20}[ \t]+)?(?P<v>[A-Za-z0-9._~+/=-]{16,})", "",
+     (("authorization",),)),
+    (r"(?i)\bbearer\s+(?P<v>[A-Za-z0-9._~+/=-]{16,})", "", (("bearer",),)),
+    # Cookie: a=1; b=2. Up to white space, so that a header that ends a line does not take the next line with it
+    (r"(?i)\b(?:set-)?cookie\\?[\"']?\s*:\s*\\?[\"']?(?P<v>[^\s;\"'\\]{6,}(?:;\s*[^\s;\"'\\]+)*)", "", (("cookie",),)),
+    # ://user:password@host, and ://token@host when what stands before the @ is long enough to be a token
+    (r"://(?P<v>[^/\s:@]+:[^/\s@]+)@", "", (("://",), ("@",))),
+    (r"://(?P<v>[^/\s:@]{20,})@", "", (("://",), ("@",))),
+    # ?sig=, ?key= and the signature of a presigned URL
+    (r"(?i)[?&](?:sig|signature|key|x-amz-signature|x-amz-security-token|x-goog-signature)=(?P<v>[A-Za-z0-9%+/=_.~-]{16,})",
+     "", (("sig=", "signature=", "key=", "x-amz-security-token="),)),
+    # curl -u user:password and -ubob:password, http -a user:password
+    (_command("curl|wget|https?|xh") + r"[^|;&\n]{0,500}?\s(?:(?:-[uU]|--(?i:user|proxy-user))[ =]+|-[uU])[\"']?[^\s:\"']+:"
+     r"(?P<v>[^\s\"']+)", "", (("curl", "wget", "http", "xh"), ("-u", "--user", "--proxy-user"))),
+    (_command("https?|xh") + r"[^|;&\n]{0,500}?\s(?:-a|--auth)[ =]+[\"']?[^\s:\"']+:(?P<v>[^\s\"']+)", "",
+     (("http", "xh"), ("-a ", "-a=", "--auth"))),
+    # mysql -pPASSWORD. -P is the port, and `-p name` asks for the password and names a database
+    (_command("mysql|mysqldump|mysqladmin|mysqlsh|mariadb|mariadb-dump|mariadb-admin|mycli")
+     + r"[^|;&\n]{0,300}?\s-p(?P<v>(?![\s-])\S+)", "", (("mysql", "mariadb", "mycli"), ("-p",))),
+    # sshpass -p PASSWORD, docker login -p PASSWORD, redis-cli -a PASSWORD, mongosh -p PASSWORD
+    (_command("sshpass") + r"[^|;&\n]{0,100}?\s-p[ \t]*" + _WORD_VALUE, "", (("sshpass",),)),
+    (_command("docker|podman|nerdctl") + r"[ \t]+login(?=\s)[^|;&\n]{0,300}?\s-p[ =]*" + _WORD_VALUE, "",
+     (("docker", "podman", "nerdctl"), ("login",))),
+    (_command("redis-cli") + r"[^|;&\n]{0,300}?\s-a[ \t]+" + _WORD_VALUE, "", (("redis-cli",),)),
+    (_command("mongo|mongosh|mongodump|mongorestore|mongoexport|mongoimport") + r"[^|;&\n]{0,300}?\s-p[ =]+" + _WORD_VALUE,
+     "", (("mongo",),)),
+    # aws configure set aws_secret_access_key VALUE
+    (_command("aws") + r"[ \t]+configure[ \t]+set[ \t]+[\w.-]{0,40}(?i:secret|token|password)[\w.-]{0,40}[ \t]+" + _WORD_VALUE, "",
+     (("aws",), ("configure",))),
+    (r"(?i)\bConvertTo-SecureString\s+(?:-String\s+)?(?P<v>\"[^\"\n]+\"|'[^'\n]+'|[^\s-]\S*)", "", (("convertto-securestring",),)),
+    # --password value, --token=value, -Password value
+    (rf"(?i)(?<![\w-])--?(?:{_NAMES}|pass|auth[_-]?token)(?:[ =]+|:)(?P<v>{_VALUE})", "", (("pass", "secret", "token", "key"),)),
+    # --http-password value, --vault-password=value. Not --no-password -h db: an option is not a value
+    (rf"(?i)(?<![\w-])--(?!no[_-]|ask[_-]|skip[_-])(?:[a-z0-9]+[_-])+(?:{_NAMES}|pass)(?:[ =]+|:)(?P<v>(?!-){_VALUE})", "",
+     (("pass", "secret", "token", "key"),)),
+    # <password>value</password>
+    (rf"(?i)<(?:{_NAMES})>(?P<v>[^<>\n]{{1,200}})</", "", (("</",),)),
+]]
+# NAME=value, NAME: value, "name": "value", $env:NAME = "value", os.environ['NAME'] = 'value'. The name is what gives
+# the value away. DB_PASS and MYSQL_PWD are such names; PWD, the working directory, is not.
+_KEYED = _Keyed(f"(?:{_NAMES.replace('token', 'token(?!iz)')}|(?<=[_-])(?:pass|pwd)(?![A-Za-z0-9]))",
+                r"\\?[\"']?\]?\s*[=:]\s*", _VALUE)
+_KEYED_NEEDS = ("pass", "secret", "token", "key", "pwd")
+# What stands after such a name and is not a credential. A count of tokens: max_tokens=4096, "input_tokens": 1200.
+_COUNT_NAME = re.compile(r"(?i)(?:tokens|(?:max|min|num|total|input|output|prompt|completion|cached|reasoning)[_-]?token|"
+                         r"token[_-]?(?:count|limit|budget|usage|used))")
+_NUMBER = re.compile(r"\\?[\"']?\d+(?:\.\d+)?\\?[\"']?")
+_VALUE_ENDS = r"\\?[\"']?(?=$|[\s,;)}\]&|])"
+# A pointer to a value kept elsewhere: $TOKEN, ${TOKEN}, %TOKEN%, ${{ secrets.TOKEN }}, os.environ['TOKEN'],
+# process.env.TOKEN. And a command that fetches one, $(...) or `...`: that is a command, and a report shows commands.
+_POINTER = re.compile(
+    r"\\?[\"']?(?:(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[0-9@]|\$env:[A-Za-z_][A-Za-z0-9_]*"
+    r"|%[A-Za-z_][A-Za-z0-9_]*%|\$\{\{[^{}\n]{1,200}\}\}"
+    r"|os\.environ\[\\?[\"'][A-Za-z_][A-Za-z0-9_]*\\?[\"']\]|os\.(?:environ\.get|getenv)\(\\?[\"'][A-Za-z_][A-Za-z0-9_]*\\?[\"']\)"
+    r"|process\.env\.[A-Za-z_][A-Za-z0-9_]*|process\.env\[\\?[\"'][A-Za-z_][A-Za-z0-9_]*\\?[\"']\])" + _VALUE_ENDS
+    + r"|(?P<runs>\$\(|`))")
+# true, false and null, and the name of a type: `password: str` in a signature, `token: string` in a schema.
+_TYPE = r"(?:Optional\[)?(?:str|string|String|bytes|bool|boolean|Boolean|int|float|number|any|Any|object|SecretStr)\]?" \
+        r"(?:[ \t]*\|[ \t]*(?:None|null|undefined))?"
+_NOT_A_VALUE = re.compile(rf"\\?[\"']?(?:(?i:true|false|null|none|nil|undefined)|{_TYPE})\\?[\"']?(?=$|[\s,;)}}\]&|=:])")
+_TYPED_DEFAULT = re.compile(rf"{_TYPE}[ \t]*=[ \t]*(?P<v>{_VALUE})")
+# passwd: files systemd, in nsswitch.conf, names where accounts are looked up
+_REDACTED = re.compile(r"<redacted(?: [A-Za-z ]{1,40})?>")
+_NSSWITCH = re.compile(r"passwd:[ \t]*(?:files|compat|db|sss|systemd|nis|ldap|winbind)\b")
+
+# What main hid, kept as main wrote it, so that a report never shows what main's reports left out: its token shapes,
+# Authorization headers, passwords in URLs and NAME=value. tests/test_floor.py holds redact() to that. One thing is
+# not kept: main hid up to 8,000 characters of anything without a hyphen between a BEGIN and an END line, commands
+# included. What a private key is, is now for _PrivateKeys alone to say.
+_V010_SHAPES: list[tuple[str, re.Pattern]] = [(kind, re.compile(rx)) for kind, rx in [
+    ("Anthropic API key", r"sk-ant-[A-Za-z0-9_-]{20,}"),
+    ("OpenAI API key", r"sk-(?:proj-)?[A-Za-z0-9_-]{32,}"),
+    ("GitHub token", r"(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"),
+    ("Slack token", r"xox[abprs]-[A-Za-z0-9-]{16,}"),
+    ("AWS access key ID", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    ("GitLab token", r"glpat-[A-Za-z0-9_-]{20,}"),
+    ("Stripe secret key", r"\b[sr]k_live_[A-Za-z0-9]{20,}"),
+    ("npm token", r"\bnpm_[A-Za-z0-9]{36}\b"),
+    ("private key", r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----"),
+]]
+_V010_AUTH = re.compile(r"(?i)\b(authorization\s*:\s*(?:bearer|basic|token)\s+)[^\s\"']+")
+_V010_USERINFO = re.compile(r"(://)[^/\s:@]+:[^/\s@]+@")
+_V010_KEYED = _Keyed(r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)", r"\s*[=:]\s*",
+                     r"(?:\"[^\"\s]{6,}\"|'[^'\s]{6,}'|[^\s\"'&;,<>]{6,})")
+_V010_KEYED_NEEDS = ("pass", "secret", "token", "key")
 
 
 def find_secrets(text: str) -> list[tuple[str, str]]:
     """(kind, fingerprint) for each credential-shaped value. The value itself is never returned."""
     out = []
     for kind, rx in SECRET_SHAPES:
-        for m in rx.finditer(text):
-            out.append((kind, hashlib.sha256(m.group(0).encode()).hexdigest()[:12]))
+        for m in _shape_matches(kind, rx, text):
+            value = m.material if isinstance(m, _Found) else m.group(0)
+            out.append((kind, hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:12]))
     return out
 
 
-# What is shown keeps main's patterns for these two. The boundary above keeps task-... out of BB009, but a list that
-# quietens a finding must not decide what a report prints: xsk-... is still hidden, as "<redacted>".
-_SHOWN = [(kind, re.compile(rx), dict(SECRET_SHAPES)[kind]) for kind, rx in (
-    ("Anthropic API key", r"sk-ant-[A-Za-z0-9_-]{20,}"), ("OpenAI API key", r"sk-(?:proj-)?[A-Za-z0-9_-]{32,}"))]
-
-
 def redact(text: str) -> str:
-    """Remove credential values so a report can be shared."""
-    for kind, rx, exact in _SHOWN:
-        text = rx.sub(lambda m: f"<redacted {kind}>" if exact.match(m.string, m.start()) else "<redacted>", text)
+    """Remove credential values so a report can be shared.
+
+    Every pattern is matched on the text as it stands, and the union of what they match is left out. A pattern run
+    over text another one had already changed could miss what it was written for: once the BEGIN line of a long key
+    is replaced, nothing finds its body. And main's own patterns are part of the union, so a report never shows a
+    value that main's reports hid, whatever a newer pattern decides.
+    """
+    low = _lower(text)
+    spans = _hidden_v010(text, low)
     for kind, rx in SECRET_SHAPES:
-        text = rx.sub(f"<redacted {kind}>", text)
-    text = _AUTH.sub(r"\1<redacted>", text)
-    text = _URL_USERINFO.sub(r"\1<redacted>@", text)
-    return _KEYED.sub(lambda name, value: name + value if "<redacted" in value else name + "<redacted>", text)
+        spans.extend((m.start(), m.end(), kind) for m in _shape_matches(kind, rx, text))
+    for rx, label, needs in _REDACTIONS:
+        if not all(_held(low, group) for group in needs):
+            continue
+        hidden = "v" in rx.groupindex
+        for m in _commands(rx, text) if "command" in rx.groupindex else rx.finditer(text):
+            a, b = m.span("v") if hidden else m.span()
+            if not _points_elsewhere(text, a, b):
+                spans.append((a, b, label))
+    if _held(low, _KEYED_NEEDS):
+        for start, mid, end in _KEYED.finditer(text):
+            spans.extend(_named_value(text, start, mid, end))
+    return _leave_out(text, spans)
+
+
+def _points_elsewhere(text: str, a: int, b: int) -> bool:
+    """True when the value at a..b is a pointer to a credential, such as $TOKEN, and not a credential. Or the
+    <redacted> that stands for one: a title is redacted when it is made and again when the report is written."""
+    m = _POINTER.match(text, a)
+    if m and (m.end() >= b or m.group("runs") or not text[m.end():b].strip(",;)}]&|")):
+        return True
+    m = _REDACTED.match(text, a)
+    return bool(m) and m.end() >= b
+
+
+def _named_value(text: str, start: int, mid: int, end: int) -> list[tuple[int, int, str]]:
+    """What to hide of the value at mid..end that follows the name at start..mid: all of it, unless it is a count,
+    a pointer or a word that is no credential. After the name of a type, a default value is one: token: str = "x"."""
+    if _COUNT_NAME.search(text, start, mid) and _NUMBER.fullmatch(text, mid, end):
+        return []
+    if _points_elsewhere(text, mid, end) or _NSSWITCH.match(text, start):
+        return []
+    if _NOT_A_VALUE.match(text, mid):
+        default = _TYPED_DEFAULT.match(text, mid)
+        if default and not _points_elsewhere(text, *default.span("v")) and not _NOT_A_VALUE.match(text, default.start("v")):
+            return [(*default.span("v"), "")]
+        return []
+    return [(mid, end, "")]
+
+
+def _hidden_v010(text: str, low: str) -> list[tuple[int, int, str]]:
+    """Where main's redact() would leave text out, as spans of `text`.
+
+    main ran its patterns one after the other, each over what the one before had left. Here what a pattern hides is
+    replaced by as many spaces, so the next pattern sees the text at the same places. The spans carry no name: a
+    name comes from this version's own patterns.
+    """
+    spans: list[tuple[int, int, str]] = []
+    work = text
+    for kind, rx in _V010_SHAPES:
+        work = _blank(_shape_matches(kind, rx, work), work, spans, 0, 0)
+    if _held(low, ("authorization",)):
+        work = _blank(_V010_AUTH.finditer(work), work, spans, 1, 0)
+    if "://" in text:
+        work = _blank(_V010_USERINFO.finditer(work), work, spans, 1, 1)
+    if _held(low, _V010_KEYED_NEEDS):
+        spans.extend((mid, end, "") for _, mid, end in _V010_KEYED.finditer(work) if "<redacted" not in work[mid:end])
+    return spans
+
+
+def _blank(matches, work: str, spans: list, group: int, keep_last: int) -> str:
+    """Note each of the matches in `spans`, without the text of `group` and the last `keep_last` characters, and give
+    back `work` with that part of each match turned into spaces."""
+    out, last = [], 0
+    for m in matches:
+        a, b = m.end(group) if group else m.start(), m.end() - keep_last
+        spans.append((a, b, ""))
+        out += [work[last:a], " " * (b - a)]
+        last = b
+    return "".join(out) + work[last:] if out else work
+
+
+def _leave_out(text: str, spans: list[tuple[int, int, str]]) -> str:
+    """The text with each run of characters that a span covers replaced by <redacted> or <redacted KIND>."""
+    runs: list[list] = []
+    for a, b, label in sorted(s for s in spans if s[1] > s[0]):
+        if runs and a < runs[-1][1]:
+            runs[-1][1] = max(runs[-1][1], b)
+            runs[-1][2] = runs[-1][2] or label
+        else:
+            runs.append([a, b, label])
+    out, last = [], 0
+    for a, b, label in runs:
+        out += [text[last:a], f"<redacted {label}>" if label else "<redacted>"]
+        last = b
+    return "".join(out) + text[last:]
 
 
 def visible(text: str) -> str:
