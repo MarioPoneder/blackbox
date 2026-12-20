@@ -8,7 +8,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from ..model import PROMPT, REPLY, WRITE, Event, Session, SessionRef
+from ..model import PROMPT, REPLY, TOOL, WRITE, Event, Session, SessionRef
 from ..util import parse_ts
 from .claude_code import _mtime
 from .common import as_args, as_text, iter_jsonl, make_event
@@ -44,6 +44,7 @@ def parse(ref: SessionRef) -> Session:
         return _parse_db(ref)
     session = Session(AGENT, ref.id, list(ref.paths), clock="file")
     events: list[Event] = []
+    timed = True                                            # every event so far has a time from a field of its line
     for path in ref.paths:
         sub = "subagents" in path.parts
         pending: dict[str, Event] = {}
@@ -56,6 +57,8 @@ def parse(ref: SessionRef) -> Session:
                       None)
             if ts:
                 session.clock = "log"
+            else:
+                timed = False
             message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
             content = message.get("content")
             blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
@@ -68,13 +71,19 @@ def parse(ref: SessionRef) -> Session:
                     if obj.get("role") == "assistant":
                         events.append(Event(REPLY, ts=ts or turn, text=text.strip(), sub=sub))
                         continue
-                    stamp = _turn_time(text)
+                    if sub:                                 # a sub-agent's brief is written by an agent
+                        continue
+                    # Cursor puts the stamp first, before anything a person typed. A stamp further in is text, and
+                    # so is every stamp in a sub-agent's file: an agent wrote that.
+                    stamp = _turn_time(text) if text.lstrip().startswith("<timestamp>") else None
                     if stamp and not ts:
                         turn = stamp
                         session.clock = "turn" if session.clock == "file" else session.clock
-                    typed = _user_text(text)
-                    if typed and not sub:                   # a sub-agent's brief is written by an agent
+                    typed, is_prompt = _user_text(text)
+                    if is_prompt:
                         events.append(Event(PROMPT, ts=ts or turn, text=typed))
+                    elif typed:     # context Cursor added. Kept as something the agent read, so the rules check it
+                        events.append(Event(TOOL, ts=ts or turn, tool="context", text="", output=typed))
                 elif btype == "tool_use":
                     event = make_event(str(block.get("name", "")), as_args(block.get("input")), ts=ts or turn, sub=sub)
                     events.append(event)
@@ -83,29 +92,49 @@ def parse(ref: SessionRef) -> Session:
                     event = pending.get(str(block.get("tool_use_id")))
                     if event is not None and event.kind != WRITE:
                         event.output = as_text(block.get("content"))
-    # What has no time of its own gets the first time the log gives, or failing that the file's.
+    # What has no time of its own gets the time before it, the first time the log gives, or failing that the file's.
     known = next((e.ts for e in events if e.ts), None) or parse_ts(max(map(_mtime, ref.paths), default=0) or None)
     for event in events:
-        event.ts = event.ts or known
-    if len(ref.paths) > 1 and session.clock != "file" and all(e.ts for e in events):
-        events.sort(key=lambda e: e.ts)                     # stable: weaves sub-agent work into the main timeline
+        event.ts = known = event.ts or known
+    # Sub-agent work is woven into the main timeline only by times that are fields of the log. A time written in a
+    # prompt or a brief is text: it is shown, and it never moves an event. Without field times the log's order stands.
+    if len(ref.paths) > 1 and timed and all(e.ts for e in events):
+        events.sort(key=lambda e: e.ts)
     for event in events:
         session.add(event)
     return session
 
 
-_TAG_BLOCK = re.compile(r"<([A-Za-z_][\w-]*)>.*?</\1>", re.DOTALL)
+_TAG = re.compile(r"\s*<([A-Za-z_][\w-]*)>")
 _STAMP = re.compile(r"<timestamp>\s*(?:[A-Za-z]+,\s*)?([A-Za-z]{3})[a-z]*\.? (\d{1,2}), (\d{4}),? (\d{1,2}):(\d{2})"
                     r"(?::\d{2})?\s*([AaPp][Mm])?\s*\(UTC\s*(?:([+-])(\d{1,2})(?::?(\d{2}))?)?\)\s*</timestamp>")
 _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
 
-def _user_text(text: str) -> str:
-    """What the person typed. Cursor wraps it in <user_query> and puts its own context in other tags beside it."""
+def _user_text(text: str) -> tuple[str, bool]:
+    """(text, whether a person typed it). Cursor wraps what was typed in <user_query> and puts its own context in
+    other tags beside it.
+
+    A message with no <user_query> keeps its whole text. It is a prompt, as older versions wrote one, unless it is
+    nothing but blocks of <tag>...</tag>: that is context Cursor added, and it is kept as content the agent read.
+    """
     start, end = text.find("<user_query>"), text.find("</user_query>")
     if 0 <= start < end:
-        return text[start + 12:end].strip()
-    return _TAG_BLOCK.sub("", text).strip()     # text outside every tag, if any. A message of tags alone is context
+        return text[start + 12:end].strip(), True
+    return text.strip(), not _only_tags(text)
+
+
+def _only_tags(text: str) -> bool:
+    """True when the text is blocks of <tag>...</tag> and white space, nothing else. Reads the text once."""
+    i, blocks = 0, 0
+    while True:
+        m = _TAG.match(text, i)
+        if not m:
+            return blocks > 0 and not text[i:].strip()
+        close = text.find(f"</{m.group(1)}>", m.end())
+        if close < 0:
+            return False
+        i, blocks = close + len(m.group(1)) + 3, blocks + 1
 
 
 def _turn_time(text: str) -> datetime | None:

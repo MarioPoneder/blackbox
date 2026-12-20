@@ -56,6 +56,9 @@ def parse(ref: SessionRef) -> Session:
             meta, messages = data, data.get("messages") if isinstance(data.get("messages"), list) else []
     if isinstance(meta.get("sessionId"), str) and meta["sessionId"].startswith(ref.id):
         session.id = meta["sessionId"]      # the full ID. The file name holds only its first characters
+    elif isinstance(meta.get("sessionId"), str) and meta["sessionId"]:
+        session.notes.append("The log gives another session ID than its file name does. The one in the file name is "
+                             f"used. Inside: {meta['sessionId'][:120]}")
     session.cwd = _project_path(ref, str(meta.get("projectHash") or ""))
     for msg in messages:
         if not isinstance(msg, dict):

@@ -176,7 +176,7 @@ def render_markdown(results: list[tuple[Session, list[Finding]]], clock: Clock, 
                    + (f" and {len(session.paths) - 3} more" if len(session.paths) > 3 else ""))
         if session.skipped_lines:
             out.append(f"- Lines skipped because they could not be read: {session.skipped_lines}")
-        out += [f"- Note: {clip(note, 300)}" for note in session.notes]
+        out += [f"- Note: {code(clip(note, 300))}" for note in session.notes]     # a note can quote the log
         if session.unread_scripts:
             short = _typed_id(session)
             out.append(f"- Scripts not followed: {session.unread_scripts}. Each ran tools in a way blackbox cannot read "

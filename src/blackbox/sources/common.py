@@ -40,7 +40,7 @@ def iter_jsonl(path: Path) -> Iterator[dict | None]:
                     continue
                 try:
                     obj = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):    # brackets nested too deep to read are not a line of a log
                     yield None
                     continue
                 yield obj if isinstance(obj, dict) else None
@@ -121,13 +121,13 @@ def split_mcp(name: str, namespace: str = "") -> tuple[str, str] | None:
 
 def make_event(name: str, args: dict, *, namespace: str = "", **extra) -> Event:
     """Classify one tool call."""
-    if name.lower() in {"calldynamictool", "call_dynamic_tool"} and (args.get("toolName") or args.get("tool_name")):
-        # Cursor wraps some calls: {"namespace": "cursor", "toolName": "WebFetch", "arguments": {...}}.
-        # Its own tools are in the namespace "cursor". Any other namespace is a server that offers the tool.
-        inner = str(args.get("toolName") or args.get("tool_name"))
+    # Cursor wraps some calls: {"namespace": "cursor", "toolName": "WebFetch", "arguments": {...}}.
+    # Its own tools are in the namespace "cursor". Any other namespace is a server that offers the tool.
+    # Unwrapped in a loop: a call wrapped thousands of times is still the call inside it.
+    while name.lower() in {"calldynamictool", "call_dynamic_tool"} and (args.get("toolName") or args.get("tool_name")):
         space = str(args.get("namespace") or "")
-        return make_event(inner, as_args(args.get("arguments")),
-                          namespace="" if space in ("", "cursor") else "mcp__" + space, **extra)
+        name, args = str(args.get("toolName") or args.get("tool_name")), as_args(args.get("arguments"))
+        namespace = "" if space in ("", "cursor") else "mcp__" + space
     key = name.lower()
     mcp = split_mcp(name, namespace)
     if mcp is None and key in {"callmcptool", "call_mcp_tool"}:
@@ -177,5 +177,13 @@ def _paths(args: dict) -> list[str]:
 def _compact(args: dict) -> str:
     try:
         return json.dumps(args, ensure_ascii=False, separators=(",", ":")) if args else ""
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
+        return _shallow(args)
+
+
+def _shallow(args: object) -> str:
+    """Arguments nested too deep to write out: the text Python gives, or a mark when that is too deep as well."""
+    try:
         return str(args)
+    except RecursionError:
+        return "<arguments nested too deep to show>"
