@@ -75,14 +75,23 @@ def as_args(value: object) -> dict:
     return {}
 
 
+_SHELL_FLAG = {"bash": {"-lc", "-c", "-ic"}, "sh": {"-lc", "-c", "-ic"}, "zsh": {"-lc", "-c", "-ic"},
+               "powershell": {"-command", "-c"}, "pwsh": {"-command", "-c"}, "cmd": {"/c", "/k"}}
+
+
 def command_text(value: object) -> str:
-    """A command given as a string or as an argv list. Unwraps `bash -lc '...'`."""
+    """A command given as a string or as an argv list. Unwraps `bash -lc '...'` and `powershell.exe -Command '...'`."""
     if isinstance(value, str):
         return value
     if isinstance(value, list) and value:
         argv = [str(v) for v in value]
-        if len(argv) >= 3 and Path(argv[0]).name in {"bash", "sh", "zsh"} and argv[1] in {"-lc", "-c", "-ic"}:
-            return argv[2]
+        shell = re.split(r"[\\/]", argv[0])[-1].lower().removesuffix(".exe")
+        flags = _SHELL_FLAG.get(shell)
+        if flags and len(argv) >= 3:
+            # The script follows the flag. PowerShell and cmd take other switches first, such as -NoProfile.
+            at = next((i for i, a in enumerate(argv[1:], 1) if a.lower() in flags), 0)
+            if at and at + 1 < len(argv) and (shell not in ("bash", "sh", "zsh") or at == 1):
+                return argv[at + 1] if at + 2 == len(argv) else " ".join(argv[at + 1:])
         return shlex.join(argv)
     return ""
 
@@ -93,7 +102,7 @@ def patch_paths(patch: str) -> list[str]:
 
 def split_mcp(name: str, namespace: str = "") -> tuple[str, str] | None:
     """(server, tool) when the name says this is an MCP tool."""
-    if namespace:
+    if namespace.startswith("mcp__"):     # Codex has other namespaces too, such as collaboration and clock
         server = namespace.removeprefix("mcp__").strip("_")
         return (server or namespace, name)
     if name.startswith("mcp__"):
