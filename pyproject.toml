@@ -13,6 +13,7 @@ authors = [{ name = "Mostly Harmless" }]
 dependencies = []
 classifiers = [
   "Environment :: Console",
+  "Operating System :: OS Independent",
   "Topic :: Security",
   "Programming Language :: Python :: 3",
 ]

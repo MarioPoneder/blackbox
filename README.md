@@ -187,9 +187,11 @@ When 1 and 2 both apply, the status is 2. A scan with a gap cannot vouch for wha
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e '.[dev]'
-.venv/bin/pytest
+.venv/bin/pip install -e '.[dev]'      # on Windows: .venv\Scripts\pip install -e ".[dev]"
+.venv/bin/pytest                       # on Windows: .venv\Scripts\pytest
 ```
+
+The tests run on Linux, Windows and macOS. A few need a FIFO or a file mode and are skipped on Windows. `BLACKBOX_FUZZ=all` makes the test that puts hostile values into the fixtures try every position.
 
 Each agent has one reader in `src/blackbox/sources/`. A reader finds session files and turns them into the same list of events. The rules in `src/blackbox/analyse.py` walk that list in order. Tests build a fake home folder and never touch yours.
 
